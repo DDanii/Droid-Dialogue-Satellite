@@ -16,13 +16,17 @@ import android.widget.CheckBox;
 import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.LinearLayout;
+import android.widget.RadioButton;
+import android.widget.RadioGroup;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import org.droiddialogue.core.NetUtil;
-import org.droiddialogue.core.SatelliteCore;
+import org.droiddialogue.core.Status;
+import org.droiddialogue.core.VoiceCore;
+import org.droiddialogue.esphome.EsphomeSatellite;
 import org.droiddialogue.wake.TemplateBuilder;
 
 import java.util.List;
@@ -40,6 +44,16 @@ public class MainActivity extends Activity {
     private EditText nameEdit;
     private CheckBox wakeCheck;
     private CheckBox speakerCheck;
+    private RadioButton connEsphome;
+    private RadioButton connWyoming;
+    private RadioButton wakePhone;
+    private RadioButton wakeHa;
+    private Button recordBtn;
+    private Button clearBtn;
+    private TextView wakeLabel;
+    private TextView help;
+    /** Which connection type the port field currently shows. */
+    private int portShows = Config.CONN_ESPHOME;
     private SeekBar sensBar;
     private SeekBar gainBar;
     private String ipText = "...";
@@ -99,13 +113,56 @@ public class MainActivity extends Activity {
         });
         root.addView(startStop);
 
+        root.addView(label("Connection to Home Assistant (applies at the next Start)"));
+        RadioGroup connGroup = new RadioGroup(this);
+        connEsphome = new RadioButton(this);
+        connEsphome.setId(101);
+        connEsphome.setText("ESPHome API (recommended): one device with the satellite and the speaker");
+        connWyoming = new RadioButton(this);
+        connWyoming.setId(102);
+        connWyoming.setText("Wyoming, with the speaker as a separate DLNA device");
+        connGroup.addView(connEsphome);
+        connGroup.addView(connWyoming);
+        connGroup.check(Config.connection == Config.CONN_WYOMING ? 102 : 101);
+        connGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            public void onCheckedChanged(RadioGroup g, int id) {
+                syncFromUi();
+                Config.connection = id == 102 ? Config.CONN_WYOMING : Config.CONN_ESPHOME;
+                portShows = Config.connection;
+                portEdit.setText(String.valueOf(Config.activePort()));
+                applyMode();
+            }
+        });
+        root.addView(connGroup);
+        portShows = Config.connection;
+
         root.addView(label("Port"));
         portEdit = new EditText(this);
         portEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
-        portEdit.setText(String.valueOf(Config.port));
+        portEdit.setText(String.valueOf(Config.activePort()));
         root.addView(portEdit);
 
-        root.addView(label("Wake word (detected on this phone)"));
+        root.addView(label("Where the wake word is heard (ESPHome API only, applies at the next Start)"));
+        RadioGroup wakeGroup = new RadioGroup(this);
+        wakePhone = new RadioButton(this);
+        wakePhone.setId(201);
+        wakePhone.setText("On this phone, with your own recorded phrase");
+        wakeHa = new RadioButton(this);
+        wakeHa.setId(202);
+        wakeHa.setText("In Home Assistant (openWakeWord), the phone streams its microphone");
+        wakeGroup.addView(wakePhone);
+        wakeGroup.addView(wakeHa);
+        wakeGroup.check(Config.wakeMode == Config.WAKE_IN_HOME_ASSISTANT ? 202 : 201);
+        wakeGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
+            public void onCheckedChanged(RadioGroup g, int id) {
+                Config.wakeMode = id == 202 ? Config.WAKE_IN_HOME_ASSISTANT : Config.WAKE_ON_PHONE;
+                applyMode();
+            }
+        });
+        root.addView(wakeGroup);
+
+        wakeLabel = label("Wake phrase (detected on this phone)");
+        root.addView(wakeLabel);
         nameEdit = new EditText(this);
         nameEdit.setSingleLine(true);
         nameEdit.setText(Config.wakeName);
@@ -122,7 +179,8 @@ public class MainActivity extends Activity {
         root.addView(wakeCheck);
 
         speakerCheck = new CheckBox(this);
-        speakerCheck.setText("Also be a speaker (media player) in Home Assistant. Applies at the next Start");
+        speakerCheck.setText("Also be a speaker (DLNA media player) in Home Assistant. Applies at the next Start. "
+                + "The ESPHome API connection always has its own media player");
         speakerCheck.setChecked(Config.speakerEnabled);
         speakerCheck.setOnCheckedChangeListener(new CompoundButton.OnCheckedChangeListener() {
             public void onCheckedChanged(CompoundButton b, boolean checked) {
@@ -131,16 +189,18 @@ public class MainActivity extends Activity {
         });
         root.addView(speakerCheck);
 
-        root.addView(button("Record sample", new View.OnClickListener() {
+        recordBtn = button("Record sample", new View.OnClickListener() {
             public void onClick(View v) {
                 onRecord();
             }
-        }));
-        root.addView(button("Clear samples", new View.OnClickListener() {
+        });
+        root.addView(recordBtn);
+        clearBtn = button("Clear samples", new View.OnClickListener() {
             public void onClick(View v) {
                 Shared.clearRequested = true;
             }
-        }));
+        });
+        root.addView(clearBtn);
 
         sensLabel = text("", 14);
         root.addView(sensLabel);
@@ -186,22 +246,66 @@ public class MainActivity extends Activity {
             }
         }));
 
-        TextView help = text(
-                "How to set up\n"
-                        + "1. Tap Start.\n"
-                        + "2. In Home Assistant open Settings, Devices & services, add the Wyoming Protocol "
-                        + "integration and enter the address and port shown above (it may also be found automatically).\n"
-                        + "3. Tap Record sample three or more times and say your wake phrase the same way each time, "
-                        + "in the room where the phone will stand.\n"
-                        + "4. Watch the live score above while saying the phrase. It must drop below the threshold. "
-                        + "Raise the sensitivity if it does not, lower it if it triggers by itself.\n"
-                        + "Volume of the replies follows the media volume keys.", 13);
+        help = text("", 13);
         help.setPadding(0, dp(18), 0, 0);
         root.addView(help);
 
         updateLabels();
+        applyMode();
         return scroll;
     }
+
+    /** Shows what applies to the chosen connection type and wake word place. */
+    private void applyMode() {
+        boolean esphome = Config.connection == Config.CONN_ESPHOME;
+        boolean onPhone = !esphome || Config.wakeMode == Config.WAKE_ON_PHONE;
+        wakePhone.setEnabled(esphome);
+        wakeHa.setEnabled(esphome);
+        speakerCheck.setEnabled(!esphome);
+        nameEdit.setEnabled(onPhone);
+        wakeCheck.setEnabled(onPhone);
+        recordBtn.setEnabled(onPhone);
+        clearBtn.setEnabled(onPhone);
+        sensBar.setEnabled(onPhone);
+        wakeLabel.setText(onPhone ? "Wake phrase (detected on this phone)" : "Wake phrase (not used, Home Assistant listens)");
+        help.setText(esphome ? (onPhone ? HELP_ESPHOME_PHONE : HELP_ESPHOME_HA) : HELP_WYOMING);
+        updateLabels();
+    }
+
+    private static final String HELP_ESPHOME_PHONE =
+            "How to set up\n"
+                    + "1. Tap Start.\n"
+                    + "2. In Home Assistant open Settings, Devices & services. The phone should show up as a discovered "
+                    + "ESPHome device, tap Add. If it does not, choose Add integration, ESPHome, and enter the address and "
+                    + "port shown above. Leave the encryption key empty, this app does not support encryption.\n"
+                    + "3. Tap Record sample three or more times and say your wake phrase the same way each time, "
+                    + "in the room where the phone will stand.\n"
+                    + "4. Watch the live score above while saying the phrase. It must drop below the threshold. "
+                    + "Raise the sensitivity if it does not, lower it if it triggers by itself.\n"
+                    + "5. In Settings, Voice assistants, choose the assistant for this device. Its answers play on the "
+                    + "phone's own media player. Volume follows the media volume keys.";
+
+    private static final String HELP_ESPHOME_HA =
+            "How to set up\n"
+                    + "1. In Home Assistant install openWakeWord (Settings, Add-ons, or the Wyoming openWakeWord "
+                    + "container) and add it in Devices & services as a Wyoming device.\n"
+                    + "2. Tap Start here, then add the phone as an ESPHome device as shown above. Leave the encryption "
+                    + "key empty.\n"
+                    + "3. In Settings, Voice assistants, pick the assistant for this device and choose openWakeWord and a "
+                    + "wake word in it.\n"
+                    + "The phone then streams its microphone to Home Assistant all the time, which uses more network "
+                    + "and battery than detecting the word on the phone. Tap Talk now to test without the wake word.";
+
+    private static final String HELP_WYOMING =
+            "How to set up\n"
+                    + "1. Tap Start.\n"
+                    + "2. In Home Assistant open Settings, Devices & services, add the Wyoming Protocol "
+                    + "integration and enter the address and port shown above (it may also be found automatically).\n"
+                    + "3. Tap Record sample three or more times and say your wake phrase the same way each time, "
+                    + "in the room where the phone will stand.\n"
+                    + "4. Watch the live score above while saying the phrase. It must drop below the threshold. "
+                    + "Raise the sensitivity if it does not, lower it if it triggers by itself.\n"
+                    + "Volume of the replies follows the media volume keys.";
 
     private int dp(int v) {
         return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
@@ -240,7 +344,11 @@ public class MainActivity extends Activity {
         try {
             int p = Integer.parseInt(portEdit.getText().toString().trim());
             if (p >= 1 && p <= 65535) {
-                Config.port = p;
+                if (portShows == Config.CONN_ESPHOME) {
+                    Config.apiPort = p;
+                } else {
+                    Config.port = p;
+                }
             }
         } catch (NumberFormatException e) {
             // keep the old port
@@ -279,7 +387,7 @@ public class MainActivity extends Activity {
     }
 
     private void onTalk() {
-        SatelliteCore c = Shared.core;
+        VoiceCore c = Shared.core;
         if (c == null) {
             toast("Tap Start first");
         } else if (c.onWakeDetected("manual")) {
@@ -296,7 +404,11 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ status display
 
     private void refresh() {
-        SatelliteCore c = Shared.core;
+        VoiceCore c = Shared.core;
+        Status st = c == null ? null : c.status();
+        boolean esphome = c instanceof EsphomeSatellite;
+        boolean onPhone = c == null ? (Config.connection == Config.CONN_WYOMING || Config.wakeMode == Config.WAKE_ON_PHONE)
+                : c.localWakeWord();
         StringBuilder sb = new StringBuilder();
         sb.append("Satellite: ").append(c != null ? "running" : "stopped").append('\n');
         if (Shared.startError.length() > 0) {
@@ -310,50 +422,68 @@ public class MainActivity extends Activity {
                 ipFirst = ips.isEmpty() ? "" : ips.get(0);
                 ipAt = now;
             }
-            sb.append("Add to Home Assistant: ").append(ipText).append("  port ").append(Config.port).append('\n');
+            sb.append("Add to Home Assistant (").append(esphome ? "ESPHome" : "Wyoming").append("): ")
+                    .append(ipText).append("  port ").append(esphome ? Config.apiPort : Config.port).append('\n');
+            if (esphome && Shared.discoveryError.length() > 0) {
+                sb.append("Automatic discovery is off (").append(Shared.discoveryError)
+                        .append("), add the phone by address\n");
+            }
             sb.append("Home Assistant: ")
-                    .append(c.status.connected ? "connected (" + c.status.peer + ")" : "waiting for connection")
+                    .append(st.connected ? "connected (" + st.peer + ")" : "waiting for connection")
                     .append('\n');
-            sb.append("Pipeline: ").append(c.status.pipeline);
-            if (c.status.lastEvent.length() > 0) {
-                sb.append("   last event: ").append(c.status.lastEvent);
+            sb.append("Pipeline: ").append(st.pipeline);
+            if (st.lastEvent.length() > 0) {
+                sb.append("   last event: ").append(st.lastEvent);
             }
             sb.append('\n');
+            if (esphome) {
+                String problem = ((EsphomeSatellite) c).problem();
+                if (problem.length() > 0) {
+                    sb.append("Problem: ").append(problem).append('\n');
+                }
+                sb.append("Speaker (media player): ").append(st.speaker.length() > 0 ? st.speaker : "idle").append('\n');
+            }
             String mic = Shared.micError.length() > 0 ? Shared.micError
                     : (Shared.micInfo.length() > 0 ? "ok, " + Shared.micInfo : "starting");
             sb.append("Microphone: ").append(mic).append('\n');
 
-            int speakerPort = Shared.speakerPort;
-            if (Shared.speakerError.length() > 0) {
-                sb.append("Speaker: ").append(Shared.speakerError).append('\n');
-            }
-            if (speakerPort > 0) {
-                sb.append("Speaker (").append(Shared.speakerState).append("): in Home Assistant add the DLNA Digital Media "
-                        + "Renderer integration. If it is not offered, use http://")
-                        .append(ipFirst.length() > 0 ? ipFirst : "<address>").append(':').append(speakerPort)
-                        .append("/description.xml\n");
-            } else if ("starting".equals(Shared.speakerState)) {
-                sb.append("Speaker: starting\n");
+            if (!esphome) {
+                int speakerPort = Shared.speakerPort;
+                if (Shared.speakerError.length() > 0) {
+                    sb.append("Speaker: ").append(Shared.speakerError).append('\n');
+                }
+                if (speakerPort > 0) {
+                    sb.append("Speaker (").append(Shared.speakerState).append("): in Home Assistant add the DLNA Digital Media "
+                            + "Renderer integration. If it is not offered, use http://")
+                            .append(ipFirst.length() > 0 ? ipFirst : "<address>").append(':').append(speakerPort)
+                            .append("/description.xml\n");
+                } else if ("starting".equals(Shared.speakerState)) {
+                    sb.append("Speaker: starting\n");
+                }
             }
         }
 
-        int have = Shared.templateCount;
-        sb.append("Wake word \"").append(Config.wakeName).append("\": ");
-        if (have == 0) {
-            sb.append("no samples yet, record at least ").append(TemplateBuilder.MIN_TEMPLATES);
-        } else if (have < TemplateBuilder.MIN_TEMPLATES) {
-            sb.append(have).append(" sample(s), record ").append(TemplateBuilder.MIN_TEMPLATES - have).append(" more");
-        } else {
-            double thr = Shared.threshold * Config.thresholdScale();
-            sb.append(have).append(" samples, threshold ").append(String.format(Locale.US, "%.1f", thr));
-            double live = Shared.liveScore;
-            if (c != null && live >= 0 && live < 1e20) {
-                sb.append(", live score ").append(String.format(Locale.US, "%.1f", live));
-            } else if (c != null) {
-                sb.append(", live score -");
+        if (onPhone) {
+            int have = Shared.templateCount;
+            sb.append("Wake word \"").append(Config.wakeName).append("\": ");
+            if (have == 0) {
+                sb.append("no samples yet, record at least ").append(TemplateBuilder.MIN_TEMPLATES);
+            } else if (have < TemplateBuilder.MIN_TEMPLATES) {
+                sb.append(have).append(" sample(s), record ").append(TemplateBuilder.MIN_TEMPLATES - have).append(" more");
+            } else {
+                double thr = Shared.threshold * Config.thresholdScale();
+                sb.append(have).append(" samples, threshold ").append(String.format(Locale.US, "%.1f", thr));
+                double live = Shared.liveScore;
+                if (c != null && live >= 0 && live < 1e20) {
+                    sb.append(", live score ").append(String.format(Locale.US, "%.1f", live));
+                } else if (c != null) {
+                    sb.append(", live score -");
+                }
             }
+            sb.append('\n');
+        } else {
+            sb.append("Wake word: heard by Home Assistant (openWakeWord)\n");
         }
-        sb.append('\n');
         if (Shared.detections > 0) {
             sb.append("Detections: ").append(Shared.detections).append(", last ").append(Shared.lastDetect).append('\n');
         }

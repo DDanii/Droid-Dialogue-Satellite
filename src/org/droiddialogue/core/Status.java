@@ -8,4 +8,6 @@ public final class Status {
     /** idle, listening, thinking or speaking. */
     public volatile String pipeline = "idle";
     public volatile String lastEvent = "";
+    /** The speaker (media player) when it is part of this connection type: idle, loading, playing, paused. */
+    public volatile String speaker = "";
 }

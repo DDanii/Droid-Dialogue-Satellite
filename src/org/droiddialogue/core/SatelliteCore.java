@@ -14,7 +14,7 @@ import java.util.Map;
  *   then Home Assistant sends the spoken reply as audio-start, audio-chunk..., audio-stop
  *   and we answer with played once it has finished playing.
  */
-public final class SatelliteCore {
+public final class SatelliteCore implements VoiceCore {
     public static final int RATE = 16000;
     public static final int WIDTH = 2;
     public static final int CHANNELS = 1;
@@ -118,6 +118,14 @@ public final class SatelliteCore {
     /** The media renderer (see the dlna package) tells us when it starts and stops playing. */
     public void setExternalAudio(boolean playing) {
         externalAudio = playing;
+    }
+
+    public boolean localWakeWord() {
+        return true;
+    }
+
+    public Status status() {
+        return status;
     }
 
     private boolean pipelineBusyLocked() {

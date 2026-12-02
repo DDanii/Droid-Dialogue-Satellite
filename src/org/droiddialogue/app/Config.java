@@ -4,7 +4,19 @@ import android.content.SharedPreferences;
 
 /** User settings. Volatile fields so the UI thread can change them while the mic thread reads them. */
 final class Config {
+    static final int CONN_ESPHOME = 0;
+    static final int CONN_WYOMING = 1;
+    static final int WAKE_ON_PHONE = 0;
+    static final int WAKE_IN_HOME_ASSISTANT = 1;
+
+    /** How the phone talks to Home Assistant. Read when the service starts. */
+    static volatile int connection = CONN_ESPHOME;
+    /** Wyoming port. */
     static volatile int port = 10700;
+    /** ESPHome API port. */
+    static volatile int apiPort = 6053;
+    /** ESPHome mode only: where the wake word is detected. Read when the service starts. */
+    static volatile int wakeMode = WAKE_ON_PHONE;
     static volatile String wakeName = "hey phone";
     static volatile boolean wakeEnabled = true;
     /** 0..100, 50 keeps the automatic threshold, higher fires more easily. */
@@ -22,7 +34,10 @@ final class Config {
     }
 
     static void load(SharedPreferences p) {
+        connection = p.getInt("connection", CONN_ESPHOME) == CONN_WYOMING ? CONN_WYOMING : CONN_ESPHOME;
         port = p.getInt("port", 10700);
+        apiPort = p.getInt("apiPort", 6053);
+        wakeMode = p.getInt("wakeMode", WAKE_ON_PHONE) == WAKE_IN_HOME_ASSISTANT ? WAKE_IN_HOME_ASSISTANT : WAKE_ON_PHONE;
         wakeName = p.getString("wakeName", "hey phone");
         wakeEnabled = p.getBoolean("wakeEnabled", true);
         sensitivity = p.getInt("sensitivity", 50);
@@ -38,7 +53,10 @@ final class Config {
 
     static void save(SharedPreferences p) {
         p.edit()
+                .putInt("connection", connection)
                 .putInt("port", port)
+                .putInt("apiPort", apiPort)
+                .putInt("wakeMode", wakeMode)
                 .putString("wakeName", wakeName)
                 .putBoolean("wakeEnabled", wakeEnabled)
                 .putInt("sensitivity", sensitivity)
@@ -46,6 +64,11 @@ final class Config {
                 .putBoolean("speakerEnabled", speakerEnabled)
                 .putString("upnpUuid", upnpUuid)
                 .commit();
+    }
+
+    /** The port of the connection type in use. */
+    static int activePort() {
+        return connection == CONN_ESPHOME ? apiPort : port;
     }
 
     static double thresholdScale() {

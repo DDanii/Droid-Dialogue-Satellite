@@ -33,7 +33,7 @@ final class Notifs {
     private static Notification buildLegacy(Context ctx, String text, PendingIntent pi) {
         Notification.Builder b = new Notification.Builder(ctx)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("Wyoming satellite")
+                .setContentTitle("Droid Dialogue Satellite")
                 .setContentText(text)
                 .setContentIntent(pi)
                 .setOngoing(true);
@@ -51,7 +51,7 @@ final class Notifs {
         }
         return new Notification.Builder(ctx, CHANNEL)
                 .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("Wyoming satellite")
+                .setContentTitle("Droid Dialogue Satellite")
                 .setContentText(text)
                 .setContentIntent(pi)
                 .setOngoing(true)

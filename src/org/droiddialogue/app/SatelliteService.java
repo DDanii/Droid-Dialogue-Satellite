@@ -15,20 +15,38 @@ import org.droiddialogue.core.WyomingServer;
 import org.droiddialogue.dlna.MediaBackend;
 import org.droiddialogue.dlna.MediaRenderer;
 import org.droiddialogue.dlna.Ssdp;
+import org.droiddialogue.esphome.ApiServer;
+import org.droiddialogue.esphome.EsphomeSatellite;
+import org.droiddialogue.esphome.Mdns;
 
 import java.io.IOException;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
-/** Foreground service that keeps the Wyoming server, the microphone and the speaker running. */
+/**
+ * Foreground service that keeps the connection to Home Assistant, the microphone and the speaker running.
+ * There are two connection types, picked in the settings: the ESPHome native API (the default, one
+ * connection for the satellite and the speaker) and Wyoming with a separate DLNA speaker.
+ */
 public class SatelliteService extends Service {
+    private static final String APP_VERSION = "1.0";
+
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
-    private WyomingServer server;
     private MicCapture mic;
-    private AudioTrackSpeaker speaker;
-    private NsdAnnounce nsd;
     private boolean started;
 
-    // the DLNA speaker, started on its own thread so network setup never blocks the UI thread
+    // Wyoming
+    private WyomingServer server;
+    private AudioTrackSpeaker speaker;
+    private NsdAnnounce nsd;
+
+    // ESPHome
+    private EsphomeSatellite esphome;
+    private ApiServer api;
+    private Mdns mdns;
+
+    // the speaker, and mDNS, are started on their own thread so network setup never blocks the UI thread
     private final Object speakerLock = new Object();
     private boolean speakerDestroyed;
     private MediaPlayerBackend media;
@@ -53,26 +71,116 @@ public class SatelliteService extends Service {
         };
         Config.load(getSharedPreferences("wl", MODE_PRIVATE));
         Shared.startError = "";
+        Shared.discoveryError = "";
+        Shared.speakerError = "";
 
+        boolean viaEsphome = Config.connection == Config.CONN_ESPHOME;
+        String where = viaEsphome ? "ESPHome API on port " + Config.apiPort : "Wyoming on port " + Config.port;
         try {
-            startForeground(Notifs.ID, Notifs.build(this, "Listening on port " + Config.port));
+            startForeground(Notifs.ID, Notifs.build(this, "Listening, " + where));
         } catch (RuntimeException e) {
             fail("Cannot run in the foreground: " + e.getMessage());
             return START_NOT_STICKY;
         }
 
+        boolean ok = viaEsphome ? startEsphome() : startWyoming();
+        return ok ? START_STICKY : START_NOT_STICKY;
+    }
+
+    // ------------------------------------------------------------------ ESPHome API
+
+    private boolean startEsphome() {
+        String mac = EsphomeSatellite.macFromId(Config.upnpUuid);
+        String node = EsphomeSatellite.nodeName(Build.MODEL, mac);
+        String friendly = satelliteName();
+
+        // The media player is always part of this connection, it plays the spoken replies as well.
+        MediaPlayerBackend backend = new MediaPlayerBackend(this);
+        synchronized (speakerLock) {
+            media = backend;
+        }
+        int wake = Config.wakeMode == Config.WAKE_IN_HOME_ASSISTANT
+                ? EsphomeSatellite.WAKE_HOME_ASSISTANT : EsphomeSatellite.WAKE_LOCAL;
+        EsphomeSatellite sat = new EsphomeSatellite(node, friendly, mac, modelName(), APP_VERSION, backend, wake, Config.wakeName);
+        esphome = sat;
+        sat.start();
+
+        ApiServer s = new ApiServer(sat);
+        api = s;
+        try {
+            s.start(Config.apiPort);
+        } catch (IOException e) {
+            fail("Cannot listen on port " + Config.apiPort + ": " + e.getMessage());
+            return false;
+        }
+        Shared.core = sat;
+        acquireLocks(true);
+
+        mic = new MicCapture(this, sat);
+        mic.start();
+
+        startMdnsAsync(node, friendly, mac);
+        return true;
+    }
+
+    private void startMdnsAsync(final String node, final String friendly, final String mac) {
+        Thread t = new Thread(new Runnable() {
+            public void run() {
+                Map<String, String> txt = new LinkedHashMap<String, String>();
+                txt.put("friendly_name", friendly);
+                txt.put("version", EsphomeSatellite.ESPHOME_VERSION);
+                txt.put("mac", mac);
+                txt.put("platform", "Android");
+                txt.put("board", "android");
+                txt.put("network", "wifi");
+                Mdns m = new Mdns(node, Config.apiPort, txt, Mdns.STANDARD_PORT, true);
+                try {
+                    m.start();
+                } catch (Throwable e) {
+                    Dbg.d("mDNS failed: " + e);
+                    Shared.discoveryError = String.valueOf(e.getMessage());
+                    m.stop();
+                    return;
+                }
+                synchronized (speakerLock) {
+                    if (speakerDestroyed) {
+                        m.stop();
+                        return;
+                    }
+                    mdns = m;
+                }
+            }
+        }, "mdns-start");
+        t.setDaemon(true);
+        t.start();
+    }
+
+    private void stopMdns() {
+        Mdns m;
+        synchronized (speakerLock) {
+            m = mdns;
+            mdns = null;
+        }
+        if (m != null) {
+            m.stop();
+        }
+    }
+
+    // ------------------------------------------------------------------ Wyoming (+ DLNA speaker)
+
+    private boolean startWyoming() {
         speaker = new AudioTrackSpeaker();
         String name = satelliteName();
-        SatelliteCore core = new SatelliteCore(name, "1.0", speaker);
+        SatelliteCore core = new SatelliteCore(name, APP_VERSION, speaker);
         server = new WyomingServer(core);
         try {
             server.start(Config.port);
         } catch (IOException e) {
             fail("Cannot listen on port " + Config.port + ": " + e.getMessage());
-            return START_NOT_STICKY;
+            return false;
         }
         Shared.core = core;
-        acquireLocks();
+        acquireLocks(Config.speakerEnabled);
 
         mic = new MicCapture(this, core);
         mic.start();
@@ -81,11 +189,10 @@ public class SatelliteService extends Service {
             nsd = new NsdAnnounce();
             nsd.register(this, name, Config.port);
         }
-        Shared.speakerError = "";
         if (Config.speakerEnabled) {
             startSpeakerAsync(core, name);
         }
-        return START_STICKY;
+        return true;
     }
 
     private void startSpeakerAsync(final SatelliteCore core, final String name) {
@@ -111,7 +218,7 @@ public class SatelliteService extends Service {
                     Shared.speakerState = stateLabel(s);
                 }
             });
-            r = new MediaRenderer(Config.upnpUuid, name + " Speaker", "1.0", backend);
+            r = new MediaRenderer(Config.upnpUuid, name + " Speaker", APP_VERSION, backend);
             r.start(Config.UPNP_PORT, Ssdp.STANDARD_PORT, true);
         } catch (Throwable t) {
             Dbg.d("speaker failed: " + t);
@@ -175,20 +282,24 @@ public class SatelliteService extends Service {
         Shared.speakerError = "";
     }
 
+    // ------------------------------------------------------------------ common
+
     private void fail(String message) {
         Shared.startError = message;
         stopSelf();
     }
 
-    private static String satelliteName() {
+    private static String modelName() {
         String model = Build.MODEL == null ? "" : Build.MODEL.replaceAll("[^A-Za-z0-9 ]", "").trim();
-        if (model.length() == 0) {
-            model = "Android";
-        }
-        return "Droid Dialogue " + model;
+        return model.length() == 0 ? "Android" : model;
     }
 
-    private void acquireLocks() {
+    private static String satelliteName() {
+        return "Droid Dialogue " + modelName();
+    }
+
+    /** @param multicast also hold a multicast lock; many phones drop incoming multicast without it (mDNS, SSDP) */
+    private void acquireLocks(boolean multicast) {
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "droid-dialogue:satellite");
@@ -200,9 +311,8 @@ public class SatelliteService extends Service {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "droid-dialogue");
             wifiLock.acquire();
-            if (Config.speakerEnabled) {
-                // without this many phones drop incoming multicast, and discovery (SSDP) is multicast
-                multicastLock = wm.createMulticastLock("droid-dialogue-ssdp");
+            if (multicast) {
+                multicastLock = wm.createMulticastLock("droid-dialogue-multicast");
                 multicastLock.setReferenceCounted(false);
                 multicastLock.acquire();
             }
@@ -215,12 +325,21 @@ public class SatelliteService extends Service {
     public void onDestroy() {
         Shared.core = null;
         Shared.liveScore = -1;
-        stopSpeaker();
-        if (nsd != null) {
-            nsd.unregister();
-        }
+        Shared.discoveryError = "";
+        // the connection side first, then what it was driving
         if (server != null) {
             server.stop();
+        }
+        if (api != null) {
+            api.stop();
+        }
+        if (esphome != null) {
+            esphome.shutdown();
+        }
+        stopSpeaker();
+        stopMdns();
+        if (nsd != null) {
+            nsd.unregister();
         }
         if (mic != null) {
             mic.shutdown();

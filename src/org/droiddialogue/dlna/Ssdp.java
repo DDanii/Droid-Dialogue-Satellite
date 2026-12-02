@@ -9,7 +9,6 @@ import java.net.DatagramSocket;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.net.InterfaceAddress;
 import java.net.MulticastSocket;
 import java.net.NetworkInterface;
 import java.nio.charset.Charset;
@@ -266,42 +265,11 @@ public final class Ssdp {
 
     /** The address of this device that the peer can reach: the one in the same subnet. */
     static String localIpFor(InetAddress peer) {
-        try {
-            Enumeration<NetworkInterface> en = NetworkInterface.getNetworkInterfaces();
-            while (en != null && en.hasMoreElements()) {
-                NetworkInterface ni = en.nextElement();
-                List<InterfaceAddress> list = ni.getInterfaceAddresses();
-                if (list == null) {
-                    continue;
-                }
-                for (int i = 0; i < list.size(); i++) {
-                    InetAddress a = list.get(i).getAddress();
-                    if (a instanceof Inet4Address && peer instanceof Inet4Address
-                            && sameSubnet(a.getAddress(), peer.getAddress(), list.get(i).getNetworkPrefixLength())) {
-                        return a.getHostAddress();
-                    }
-                }
-            }
-        } catch (Exception e) {
-            // fall through
-        }
-        List<String> all = NetUtil.localIPv4();
-        return all.isEmpty() ? "127.0.0.1" : all.get(0);
+        return NetUtil.localIpFor(peer);
     }
 
     static boolean sameSubnet(byte[] a, byte[] b, int prefix) {
-        if (a.length != 4 || b.length != 4 || prefix < 0 || prefix > 32) {
-            return false;
-        }
-        int bits = prefix;
-        for (int i = 0; i < 4 && bits > 0; i++) {
-            int mask = bits >= 8 ? 0xff : (0xff << (8 - bits)) & 0xff;
-            if ((a[i] & mask) != (b[i] & mask)) {
-                return false;
-            }
-            bits -= 8;
-        }
-        return true;
+        return NetUtil.sameSubnet(a, b, prefix);
     }
 
     // ------------------------------------------------------------------ announcing

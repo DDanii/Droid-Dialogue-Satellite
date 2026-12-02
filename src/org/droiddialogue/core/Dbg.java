@@ -7,6 +7,8 @@ public final class Dbg {
     }
 
     public static volatile Sink sink;
+    /** A second listener, used to send the log to Home Assistant's ESPHome log viewer. */
+    public static volatile Sink tap;
 
     private Dbg() {
     }
@@ -15,6 +17,10 @@ public final class Dbg {
         Sink s = sink;
         if (s != null) {
             s.d(msg);
+        }
+        Sink t = tap;
+        if (t != null) {
+            t.d(msg);
         }
     }
 }

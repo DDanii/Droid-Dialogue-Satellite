@@ -7,7 +7,7 @@ import android.media.MediaRecorder;
 
 import org.droiddialogue.core.Dbg;
 import org.droiddialogue.core.Resampler;
-import org.droiddialogue.core.SatelliteCore;
+import org.droiddialogue.core.VoiceCore;
 import org.droiddialogue.wake.TemplateBuilder;
 import org.droiddialogue.wake.TemplateStore;
 import org.droiddialogue.wake.WakeWordDetector;
@@ -34,7 +34,7 @@ final class MicCapture extends Thread {
     /** Tried in this order. Some old phones only record at 44.1 kHz or 48 kHz. */
     private static final int[] CAPTURE_RATES = {16000, 48000, 44100, 32000, 22050};
 
-    private final SatelliteCore core;
+    private final VoiceCore core;
     private int captureRate = RATE;
     private Resampler resampler;
     private final File file;
@@ -49,7 +49,7 @@ final class MicCapture extends Thread {
     private boolean wasBusy;
     private long cooldownUntil;
 
-    MicCapture(Context ctx, SatelliteCore core) {
+    MicCapture(Context ctx, VoiceCore core) {
         super("mic-capture");
         this.core = core;
         this.file = new File(ctx.getFilesDir(), "templates.bin");
@@ -216,7 +216,8 @@ final class MicCapture extends Thread {
             return;
         }
 
-        if (!Config.wakeEnabled || !det.isReady()) {
+        if (!core.localWakeWord() || !Config.wakeEnabled || !det.isReady()) {
+            // Home Assistant detects the wake word, or the user switched listening off
             Shared.liveScore = -1;
             return;
         }

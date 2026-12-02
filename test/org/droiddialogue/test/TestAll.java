@@ -70,6 +70,15 @@ public final class TestAll {
                 }
             }
         });
+        run("ESPHome API", new Runnable() {
+            public void run() {
+                try {
+                    EsphomeTests.run();
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        });
         run("resampler", new Runnable() {
             public void run() {
                 testResampler();
