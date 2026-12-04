@@ -36,6 +36,21 @@ public final class Msg {
     public static final int GET_TIME_REQUEST = 36;
     public static final int GET_TIME_RESPONSE = 37;
     public static final int SUBSCRIBE_HA_STATES_REQUEST = 38;
+    public static final int LIST_ENTITIES_SENSOR = 16;
+    public static final int LIST_ENTITIES_SWITCH = 17;
+    public static final int LIST_ENTITIES_TEXT_SENSOR = 18;
+    public static final int SENSOR_STATE = 25;
+    public static final int SWITCH_STATE = 26;
+    public static final int TEXT_SENSOR_STATE = 27;
+    public static final int SWITCH_COMMAND = 33;
+    public static final int LIST_ENTITIES_NUMBER = 49;
+    public static final int NUMBER_STATE = 50;
+    public static final int NUMBER_COMMAND = 51;
+    public static final int LIST_ENTITIES_SELECT = 52;
+    public static final int SELECT_STATE = 53;
+    public static final int SELECT_COMMAND = 54;
+    public static final int LIST_ENTITIES_BUTTON = 61;
+    public static final int BUTTON_COMMAND = 62;
     public static final int LIST_ENTITIES_MEDIA_PLAYER = 63;
     public static final int MEDIA_PLAYER_STATE = 64;
     public static final int MEDIA_PLAYER_COMMAND = 65;
@@ -48,6 +63,9 @@ public final class Msg {
     public static final int VOICE_ASSISTANT_ANNOUNCE_FINISHED = 120;
     public static final int VOICE_ASSISTANT_CONFIG_REQUEST = 121;
     public static final int VOICE_ASSISTANT_CONFIG_RESPONSE = 122;
+    public static final int LIST_ENTITIES_TEXT = 97;
+    public static final int TEXT_STATE = 98;
+    public static final int TEXT_COMMAND = 99;
     public static final int VOICE_ASSISTANT_SET_CONFIG = 123;
 
     // ------------------------------------------------------------------ enums and flags
@@ -110,8 +128,28 @@ public final class Msg {
     public static final int MPF_VOLUME_MUTE = 8;
     public static final int MPF_PLAY_MEDIA = 512;
     public static final int MPF_STOP = 4096;
+    /** Makes Home Assistant show the "Browse media" button; ESPHome devices always report it. */
+    public static final int MPF_BROWSE_MEDIA = 131072;
     public static final int MPF_PLAY = 16384;
     public static final int MPF_MEDIA_ANNOUNCE = 1048576;
+
+    /** EntityCategory. */
+    public static final int CATEGORY_NONE = 0;
+    public static final int CATEGORY_CONFIG = 1;
+    public static final int CATEGORY_DIAGNOSTIC = 2;
+
+    /** SensorStateClass. */
+    public static final int STATE_CLASS_NONE = 0;
+    public static final int STATE_CLASS_MEASUREMENT = 1;
+    public static final int STATE_CLASS_TOTAL_INCREASING = 2;
+
+    /** NumberMode. */
+    public static final int NUMBER_MODE_AUTO = 0;
+    public static final int NUMBER_MODE_BOX = 1;
+    public static final int NUMBER_MODE_SLIDER = 2;
+
+    /** TextMode. */
+    public static final int TEXT_MODE_TEXT = 0;
 
     /** SubscribeVoiceAssistantRequest.flags: the client wants the audio inside the API connection. */
     public static final int SUBSCRIBE_API_AUDIO = 1;
@@ -175,6 +213,88 @@ public final class Msg {
 
     public static byte[] mediaPlayerState(int key, int state, float volume, boolean muted) {
         return new Pb.Writer().fixed32(1, key).uint32(2, state).float32(3, volume).bool(4, muted).toBytes();
+    }
+
+    // ---- entities: what the list messages and the state messages of the simple entity types look like
+
+    public static byte[] listButton(String objectId, int key, String name, String icon, int category) {
+        return new Pb.Writer().string(1, objectId).fixed32(2, key).string(3, name).string(5, icon)
+                .uint32(7, category).toBytes();
+    }
+
+    public static byte[] listSwitch(String objectId, int key, String name, String icon, int category) {
+        return new Pb.Writer().string(1, objectId).fixed32(2, key).string(3, name).string(5, icon)
+                .uint32(8, category).toBytes();
+    }
+
+    public static byte[] listNumber(String objectId, int key, String name, String icon, float min, float max,
+                                    float step, String unit, int mode, int category) {
+        return new Pb.Writer().string(1, objectId).fixed32(2, key).string(3, name).string(5, icon)
+                .float32(6, min).float32(7, max).float32(8, step)
+                .uint32(10, category).string(11, unit).uint32(12, mode).toBytes();
+    }
+
+    public static byte[] listSelect(String objectId, int key, String name, String icon, List<String> options,
+                                    int category) {
+        Pb.Writer w = new Pb.Writer().string(1, objectId).fixed32(2, key).string(3, name).string(5, icon);
+        for (int i = 0; i < options.size(); i++) {
+            w.string(6, options.get(i));
+        }
+        return w.uint32(8, category).toBytes();
+    }
+
+    public static byte[] listText(String objectId, int key, String name, String icon, int minLength, int maxLength,
+                                  int category) {
+        return new Pb.Writer().string(1, objectId).fixed32(2, key).string(3, name).string(5, icon)
+                .uint32(7, category).uint32(8, minLength).uint32(9, maxLength).uint32(11, TEXT_MODE_TEXT).toBytes();
+    }
+
+    public static byte[] listSensor(String objectId, int key, String name, String icon, String unit, int decimals,
+                                    int stateClass, boolean disabledByDefault, int category) {
+        return new Pb.Writer().string(1, objectId).fixed32(2, key).string(3, name).string(5, icon)
+                .string(6, unit).uint32(7, decimals).uint32(10, stateClass)
+                .bool(12, disabledByDefault).uint32(13, category).toBytes();
+    }
+
+    public static byte[] listTextSensor(String objectId, int key, String name, String icon, int category) {
+        return new Pb.Writer().string(1, objectId).fixed32(2, key).string(3, name).string(5, icon)
+                .uint32(7, category).toBytes();
+    }
+
+    public static byte[] switchState(int key, boolean on) {
+        return new Pb.Writer().fixed32(1, key).bool(2, on).toBytes();
+    }
+
+    public static byte[] numberState(int key, float value, boolean missing) {
+        return new Pb.Writer().fixed32(1, key).float32(2, value).bool(3, missing).toBytes();
+    }
+
+    public static byte[] sensorState(int key, float value, boolean missing) {
+        return new Pb.Writer().fixed32(1, key).float32(2, value).bool(3, missing).toBytes();
+    }
+
+    /** The state of a select, a text, or a text sensor. */
+    public static byte[] textState(int key, String value, boolean missing) {
+        return new Pb.Writer().fixed32(1, key).string(2, value).bool(3, missing).toBytes();
+    }
+
+    // ---- entity commands, as Home Assistant sends them (the tests play Home Assistant)
+
+    public static byte[] buttonCommand(int key) {
+        return new Pb.Writer().fixed32(1, key).toBytes();
+    }
+
+    public static byte[] switchCommand(int key, boolean on) {
+        return new Pb.Writer().fixed32(1, key).bool(2, on).toBytes();
+    }
+
+    public static byte[] numberCommand(int key, float value) {
+        return new Pb.Writer().fixed32(1, key).float32(2, value).toBytes();
+    }
+
+    /** The command of a select or a text. */
+    public static byte[] textCommand(int key, String value) {
+        return new Pb.Writer().fixed32(1, key).string(2, value).toBytes();
     }
 
     public static byte[] voiceRequest(boolean start, String conversationId, int flags, String wakeWordPhrase) {
@@ -588,6 +708,183 @@ public final class Msg {
             }
         }
         return m;
+    }
+
+    /** One entity as a list message describes it. Only the fields that the entity type has are filled. */
+    public static final class Entity {
+        public int type;
+        public String objectId = "";
+        public int key;
+        public String name = "";
+        public String icon = "";
+        public int category;
+        public boolean disabledByDefault;
+        public List<String> options = new ArrayList<String>();
+        public float min;
+        public float max;
+        public float step;
+        public String unit = "";
+        public int mode;
+        public int minLength;
+        public int maxLength;
+        public int accuracyDecimals;
+        public int stateClass;
+    }
+
+    /** @param type the message type of the list message, for example LIST_ENTITIES_NUMBER */
+    public static Entity parseListEntity(int type, byte[] p) {
+        Entity e = new Entity();
+        e.type = type;
+        Pb.Reader r = new Pb.Reader(p);
+        while (r.next()) {
+            int f = r.field();
+            int w = r.wire();
+            if (f == 1 && w == Pb.LEN) {
+                e.objectId = r.string();
+            } else if (f == 2 && w == Pb.FIXED32) {
+                e.key = r.fixed32();
+            } else if (f == 3 && w == Pb.LEN) {
+                e.name = r.string();
+            } else if (f == 5 && w == Pb.LEN) {
+                e.icon = r.string();
+            } else if (type == LIST_ENTITIES_BUTTON) {
+                if (f == 6 && w == Pb.VARINT) {
+                    e.disabledByDefault = r.bool();
+                } else if (f == 7 && w == Pb.VARINT) {
+                    e.category = r.int32();
+                }
+            } else if (type == LIST_ENTITIES_SWITCH) {
+                if (f == 7 && w == Pb.VARINT) {
+                    e.disabledByDefault = r.bool();
+                } else if (f == 8 && w == Pb.VARINT) {
+                    e.category = r.int32();
+                }
+            } else if (type == LIST_ENTITIES_NUMBER) {
+                if (f == 6 && w == Pb.FIXED32) {
+                    e.min = r.float32();
+                } else if (f == 7 && w == Pb.FIXED32) {
+                    e.max = r.float32();
+                } else if (f == 8 && w == Pb.FIXED32) {
+                    e.step = r.float32();
+                } else if (f == 9 && w == Pb.VARINT) {
+                    e.disabledByDefault = r.bool();
+                } else if (f == 10 && w == Pb.VARINT) {
+                    e.category = r.int32();
+                } else if (f == 11 && w == Pb.LEN) {
+                    e.unit = r.string();
+                } else if (f == 12 && w == Pb.VARINT) {
+                    e.mode = r.int32();
+                }
+            } else if (type == LIST_ENTITIES_SELECT) {
+                if (f == 6 && w == Pb.LEN) {
+                    e.options.add(r.string());
+                } else if (f == 7 && w == Pb.VARINT) {
+                    e.disabledByDefault = r.bool();
+                } else if (f == 8 && w == Pb.VARINT) {
+                    e.category = r.int32();
+                }
+            } else if (type == LIST_ENTITIES_TEXT) {
+                if (f == 6 && w == Pb.VARINT) {
+                    e.disabledByDefault = r.bool();
+                } else if (f == 7 && w == Pb.VARINT) {
+                    e.category = r.int32();
+                } else if (f == 8 && w == Pb.VARINT) {
+                    e.minLength = r.int32();
+                } else if (f == 9 && w == Pb.VARINT) {
+                    e.maxLength = r.int32();
+                } else if (f == 11 && w == Pb.VARINT) {
+                    e.mode = r.int32();
+                }
+            } else if (type == LIST_ENTITIES_SENSOR) {
+                if (f == 6 && w == Pb.LEN) {
+                    e.unit = r.string();
+                } else if (f == 7 && w == Pb.VARINT) {
+                    e.accuracyDecimals = r.int32();
+                } else if (f == 10 && w == Pb.VARINT) {
+                    e.stateClass = r.int32();
+                } else if (f == 12 && w == Pb.VARINT) {
+                    e.disabledByDefault = r.bool();
+                } else if (f == 13 && w == Pb.VARINT) {
+                    e.category = r.int32();
+                }
+            } else if (type == LIST_ENTITIES_TEXT_SENSOR) {
+                if (f == 6 && w == Pb.VARINT) {
+                    e.disabledByDefault = r.bool();
+                } else if (f == 7 && w == Pb.VARINT) {
+                    e.category = r.int32();
+                }
+            }
+        }
+        return e;
+    }
+
+    /** The state of one simple entity; which of the value fields applies depends on the type. */
+    public static final class EntityState {
+        public int key;
+        public boolean on;
+        public float number;
+        public String text = "";
+        public boolean missing;
+    }
+
+    /** @param type SWITCH_STATE, NUMBER_STATE, SENSOR_STATE, SELECT_STATE, TEXT_STATE or TEXT_SENSOR_STATE */
+    public static EntityState parseEntityState(int type, byte[] p) {
+        EntityState s = new EntityState();
+        Pb.Reader r = new Pb.Reader(p);
+        while (r.next()) {
+            int f = r.field();
+            int w = r.wire();
+            if (f == 1 && w == Pb.FIXED32) {
+                s.key = r.fixed32();
+            } else if (type == SWITCH_STATE) {
+                if (f == 2 && w == Pb.VARINT) {
+                    s.on = r.bool();
+                } else if (f == 4 && w == Pb.VARINT) {
+                    s.missing = r.bool();
+                }
+            } else if (type == NUMBER_STATE || type == SENSOR_STATE) {
+                if (f == 2 && w == Pb.FIXED32) {
+                    s.number = r.float32();
+                } else if (f == 3 && w == Pb.VARINT) {
+                    s.missing = r.bool();
+                }
+            } else {
+                if (f == 2 && w == Pb.LEN) {
+                    s.text = r.string();
+                } else if (f == 3 && w == Pb.VARINT) {
+                    s.missing = r.bool();
+                }
+            }
+        }
+        return s;
+    }
+
+    /** A command for a simple entity, as Home Assistant sends it. */
+    public static final class EntityCommand {
+        public int key;
+        public boolean on;
+        public float number;
+        public String text = "";
+    }
+
+    /** @param type BUTTON_COMMAND, SWITCH_COMMAND, NUMBER_COMMAND, SELECT_COMMAND or TEXT_COMMAND */
+    public static EntityCommand parseEntityCommand(int type, byte[] p) {
+        EntityCommand c = new EntityCommand();
+        Pb.Reader r = new Pb.Reader(p);
+        while (r.next()) {
+            int f = r.field();
+            int w = r.wire();
+            if (f == 1 && w == Pb.FIXED32) {
+                c.key = r.fixed32();
+            } else if (type == SWITCH_COMMAND && f == 2 && w == Pb.VARINT) {
+                c.on = r.bool();
+            } else if (type == NUMBER_COMMAND && f == 2 && w == Pb.FIXED32) {
+                c.number = r.float32();
+            } else if ((type == SELECT_COMMAND || type == TEXT_COMMAND) && f == 2 && w == Pb.LEN) {
+                c.text = r.string();
+            }
+        }
+        return c;
     }
 
     public static DeviceInfo parseDeviceInfo(byte[] p) {

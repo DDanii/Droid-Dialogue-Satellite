@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit;
 import org.droiddialogue.core.Dbg;
 import org.droiddialogue.dlna.MediaBackend;
 import org.droiddialogue.esphome.ApiServer;
+import org.droiddialogue.esphome.DeviceControls;
 import org.droiddialogue.esphome.EsphomeSatellite;
 import org.droiddialogue.esphome.Frames;
 import org.droiddialogue.esphome.Mdns;
@@ -61,6 +62,8 @@ final class EsphomeTests {
         testMdns();
         testIdentity();
         testHandshakeAndEntities();
+        testSettingsEntities();
+        testLiveWakeEngine();
         testMediaPlayer();
         testLocalWakeFlow();
         testHomeAssistantWakeFlow();
@@ -246,6 +249,10 @@ final class EsphomeTests {
         final int port;
 
         Rig(int wakeMode) throws IOException {
+            this(wakeMode, null);
+        }
+
+        Rig(int wakeMode, DeviceControls controls) throws IOException {
             sat = new EsphomeSatellite("droid-dialogue-test", "Droid Dialogue Test", "02a1b2c3d4e5", "TestPhone", "1.0",
                     media, wakeMode, "hey phone");
             sat.requestTimeoutMs = 600;
@@ -255,6 +262,9 @@ final class EsphomeTests {
             sat.healthyRunMs = 1500;
             sat.pipelineTimeoutMs = 2000;
             sat.playTimeoutMs = 3000;
+            if (controls != null) {
+                sat.setControls(controls);
+            }
             sat.start();
             server = new ApiServer(sat);
             port = server.start(0);
@@ -305,6 +315,468 @@ final class EsphomeTests {
             sb.append(String.format("%02x", b[i] & 0xff));
         }
         return sb.toString();
+    }
+
+    /** The settings and samples of the phone, as the app would provide them. */
+    static final class FakeControls implements DeviceControls {
+        volatile boolean wakeEnabled = true;
+        volatile int sensitivity = 50;
+        volatile int gainTenths = 20;
+        volatile String wakePhrase = "hey phone";
+        volatile int engine = -1;
+        volatile int samples = 3;
+        volatile double threshold = 27.83;
+        volatile double liveScore = -1;
+        volatile int detections;
+        volatile String lastDetection = "";
+        volatile String recordingStatus = "";
+        volatile String microphone = "ok, 16000 Hz";
+        volatile int records;
+        volatile int clears;
+        volatile int removals;
+
+        public boolean wakeEnabled() {
+            return wakeEnabled;
+        }
+
+        public int sensitivity() {
+            return sensitivity;
+        }
+
+        public int gainTenths() {
+            return gainTenths;
+        }
+
+        public String wakePhrase() {
+            return wakePhrase;
+        }
+
+        public void setWakeEnabled(boolean on) {
+            wakeEnabled = on;
+        }
+
+        public void setSensitivity(int v) {
+            sensitivity = v;
+        }
+
+        public void setGainTenths(int t) {
+            gainTenths = t;
+        }
+
+        public void setWakePhrase(String p) {
+            wakePhrase = p;
+        }
+
+        public void setWakeEngine(int e) {
+            engine = e;
+        }
+
+        public int sampleCount() {
+            return samples;
+        }
+
+        public int samplesNeeded() {
+            return 3;
+        }
+
+        public double threshold() {
+            return threshold;
+        }
+
+        public double liveScore() {
+            return liveScore;
+        }
+
+        public int detections() {
+            return detections;
+        }
+
+        public String lastDetection() {
+            return lastDetection;
+        }
+
+        public String recordingStatus() {
+            return recordingStatus;
+        }
+
+        public String microphone() {
+            return microphone;
+        }
+
+        public void recordSample() {
+            records++;
+        }
+
+        public void clearSamples() {
+            clears++;
+        }
+
+        public void removeLastSample() {
+            removals++;
+        }
+    }
+
+    /** Asks for the entity list and returns the entities by key, in the order they came. */
+    static Map<Integer, Msg.Entity> listEntities(FakeHa ha) throws Exception {
+        Map<Integer, Msg.Entity> all = new LinkedHashMap<Integer, Msg.Entity>();
+        ha.send(Msg.LIST_ENTITIES_REQUEST, Msg.empty());
+        long end = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < end) {
+            Frames.Frame f = ha.frames.poll(200, TimeUnit.MILLISECONDS);
+            if (f == null) {
+                continue;
+            }
+            if (f.type == Msg.LIST_ENTITIES_DONE) {
+                return all;
+            }
+            if (f.type != Msg.LIST_ENTITIES_MEDIA_PLAYER) {
+                Msg.Entity e = Msg.parseListEntity(f.type, f.payload);
+                all.put(e.key, e);
+            }
+        }
+        check(false, "the entity list ended");
+        return all;
+    }
+
+    static boolean isStateType(int t) {
+        return t == Msg.SWITCH_STATE || t == Msg.NUMBER_STATE || t == Msg.SENSOR_STATE || t == Msg.SELECT_STATE
+                || t == Msg.TEXT_STATE || t == Msg.TEXT_SENSOR_STATE;
+    }
+
+    /** Subscribes to states and returns what the phone says about every entity. */
+    static Map<Integer, Msg.EntityState> subscribeStates(FakeHa ha) throws Exception {
+        Map<Integer, Msg.EntityState> all = new LinkedHashMap<Integer, Msg.EntityState>();
+        ha.send(Msg.SUBSCRIBE_STATES_REQUEST, Msg.empty());
+        ha.send(Msg.PING_REQUEST, Msg.empty());
+        long end = System.currentTimeMillis() + 3000;
+        while (System.currentTimeMillis() < end) {
+            Frames.Frame f = ha.frames.poll(200, TimeUnit.MILLISECONDS);
+            if (f == null) {
+                continue;
+            }
+            if (f.type == Msg.PING_RESPONSE) {
+                return all;
+            }
+            if (isStateType(f.type)) {
+                Msg.EntityState st = Msg.parseEntityState(f.type, f.payload);
+                all.put(st.key, st);
+            }
+        }
+        check(false, "the states arrived");
+        return all;
+    }
+
+    /** Everything the phone pushes during this time: the latest state per entity. */
+    static Map<Integer, Msg.EntityState> pushedWithin(FakeHa ha, long ms) throws Exception {
+        Map<Integer, Msg.EntityState> all = new LinkedHashMap<Integer, Msg.EntityState>();
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end) {
+            Frames.Frame f = ha.frames.poll(Math.max(1, end - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+            if (f != null && isStateType(f.type)) {
+                Msg.EntityState st = Msg.parseEntityState(f.type, f.payload);
+                all.put(st.key, st);
+            }
+        }
+        return all;
+    }
+
+    /** The next state message for this key, or null. Other messages that arrive meanwhile are dropped. */
+    static Msg.EntityState nextState(FakeHa ha, int key, long ms) throws Exception {
+        long end = System.currentTimeMillis() + ms;
+        while (System.currentTimeMillis() < end) {
+            Frames.Frame f = ha.frames.poll(Math.max(1, end - System.currentTimeMillis()), TimeUnit.MILLISECONDS);
+            if (f != null && isStateType(f.type)) {
+                Msg.EntityState st = Msg.parseEntityState(f.type, f.payload);
+                if (st.key == key) {
+                    return st;
+                }
+            }
+        }
+        return null;
+    }
+
+    static void testSettingsEntities() throws Exception {
+        FakeControls fc = new FakeControls();
+        Rig rig = new Rig(EsphomeSatellite.WAKE_LOCAL, fc);
+        try {
+            FakeHa ha = rig.connectVoice();
+            Map<Integer, Msg.Entity> ents = listEntities(ha);
+            check(ents.size() == 16, "16 entities besides the media player: " + ents.size());
+
+            java.util.Set<String> ids = new java.util.HashSet<String>();
+            boolean idsOk = true;
+            for (Msg.Entity e : ents.values()) {
+                idsOk &= e.objectId.matches("[a-z][a-z0-9_]*") && e.name.length() > 0 && ids.add(e.objectId);
+            }
+            check(idsOk && ids.size() == ents.size(), "object ids are unique and well formed, every entity has a name");
+            check(!ents.containsKey(EsphomeSatellite.MEDIA_KEY), "no key clashes with the media player");
+
+            Msg.Entity e = ents.get(EsphomeSatellite.KEY_RECORD_SAMPLE);
+            check(e != null && e.type == Msg.LIST_ENTITIES_BUTTON && e.name.equals("Record sample")
+                    && e.objectId.equals("record_sample") && e.category == Msg.CATEGORY_CONFIG, "Record sample is a button");
+            e = ents.get(EsphomeSatellite.KEY_CLEAR_SAMPLES);
+            check(e != null && e.type == Msg.LIST_ENTITIES_BUTTON && e.name.equals("Clear samples"), "Clear samples is a button");
+            e = ents.get(EsphomeSatellite.KEY_REMOVE_LAST_SAMPLE);
+            check(e != null && e.type == Msg.LIST_ENTITIES_BUTTON && e.name.equals("Remove last sample"), "Remove last sample is a button");
+            e = ents.get(EsphomeSatellite.KEY_TALK_NOW);
+            check(e != null && e.type == Msg.LIST_ENTITIES_BUTTON && e.category == Msg.CATEGORY_NONE, "Talk now is a button in the main controls");
+            e = ents.get(EsphomeSatellite.KEY_WAKE_DETECTION);
+            check(e != null && e.type == Msg.LIST_ENTITIES_SWITCH && e.category == Msg.CATEGORY_CONFIG, "wake word detection is a switch");
+            e = ents.get(EsphomeSatellite.KEY_SENSITIVITY);
+            check(e != null && e.type == Msg.LIST_ENTITIES_NUMBER && e.min == 0f && e.max == 100f && e.step == 1f
+                    && e.mode == Msg.NUMBER_MODE_SLIDER && e.category == Msg.CATEGORY_CONFIG, "sensitivity is a slider from 0 to 100");
+            e = ents.get(EsphomeSatellite.KEY_MICROPHONE_GAIN);
+            check(e != null && e.type == Msg.LIST_ENTITIES_NUMBER && e.min == 1f && e.max == 10f
+                    && Math.abs(e.step - 0.1f) < 1e-6 && e.unit.equals("x") && e.mode == Msg.NUMBER_MODE_SLIDER,
+                    "microphone gain is a slider from 1 to 10");
+            e = ents.get(EsphomeSatellite.KEY_WAKE_ENGINE);
+            check(e != null && e.type == Msg.LIST_ENTITIES_SELECT && e.options.size() == 2
+                    && e.options.get(0).equals(EsphomeSatellite.ENGINE_PHONE)
+                    && e.options.get(1).equals(EsphomeSatellite.ENGINE_HOME_ASSISTANT), "the wake word engine is a select with two options");
+            e = ents.get(EsphomeSatellite.KEY_WAKE_PHRASE);
+            check(e != null && e.type == Msg.LIST_ENTITIES_TEXT && e.maxLength == EsphomeSatellite.MAX_PHRASE_LENGTH
+                    && e.minLength == 1 && e.mode == Msg.TEXT_MODE_TEXT, "the wake phrase is a text");
+            e = ents.get(EsphomeSatellite.KEY_SAMPLES);
+            check(e != null && e.type == Msg.LIST_ENTITIES_SENSOR && e.accuracyDecimals == 0 && e.category == Msg.CATEGORY_DIAGNOSTIC
+                    && !e.disabledByDefault, "samples is a diagnostic sensor");
+            e = ents.get(EsphomeSatellite.KEY_MATCH_THRESHOLD);
+            check(e != null && e.type == Msg.LIST_ENTITIES_SENSOR && e.accuracyDecimals == 1, "match threshold is a sensor");
+            e = ents.get(EsphomeSatellite.KEY_MATCH_SCORE);
+            check(e != null && e.type == Msg.LIST_ENTITIES_SENSOR && e.disabledByDefault, "the live score is off until the user enables it");
+            e = ents.get(EsphomeSatellite.KEY_DETECTIONS);
+            check(e != null && e.type == Msg.LIST_ENTITIES_SENSOR && e.stateClass == Msg.STATE_CLASS_TOTAL_INCREASING, "detections is a counter");
+            e = ents.get(EsphomeSatellite.KEY_RECORDING_STATUS);
+            check(e != null && e.type == Msg.LIST_ENTITIES_TEXT_SENSOR && e.category == Msg.CATEGORY_DIAGNOSTIC, "recording status is a text sensor");
+            check(ents.get(EsphomeSatellite.KEY_LAST_DETECTION) != null && ents.get(EsphomeSatellite.KEY_MICROPHONE) != null,
+                    "last detection and microphone are text sensors");
+
+            // the state of everything, when Home Assistant subscribes
+            Map<Integer, Msg.EntityState> st = subscribeStates(ha);
+            check(st.size() == 12, "a state for every entity that has one: " + st.size());
+            check(st.get(EsphomeSatellite.KEY_WAKE_DETECTION).on, "state: wake word detection is on");
+            check(st.get(EsphomeSatellite.KEY_SENSITIVITY).number == 50f, "state: sensitivity 50");
+            check(Math.abs(st.get(EsphomeSatellite.KEY_MICROPHONE_GAIN).number - 2.0f) < 1e-6, "state: gain 2.0");
+            check(st.get(EsphomeSatellite.KEY_WAKE_ENGINE).text.equals(EsphomeSatellite.ENGINE_PHONE), "state: wake word engine on this phone");
+            check(st.get(EsphomeSatellite.KEY_WAKE_PHRASE).text.equals("hey phone"), "state: wake phrase");
+            check(st.get(EsphomeSatellite.KEY_SAMPLES).number == 3f && !st.get(EsphomeSatellite.KEY_SAMPLES).missing, "state: 3 samples");
+            check(Math.abs(st.get(EsphomeSatellite.KEY_MATCH_THRESHOLD).number - 27.8f) < 1e-4, "state: threshold rounded to one decimal");
+            check(st.get(EsphomeSatellite.KEY_MATCH_SCORE).missing, "state: no live score while the detector is not running");
+            check(st.get(EsphomeSatellite.KEY_DETECTIONS).number == 0f, "state: no detections");
+            check(st.get(EsphomeSatellite.KEY_RECORDING_STATUS).missing && st.get(EsphomeSatellite.KEY_LAST_DETECTION).missing,
+                    "state: empty texts are reported as missing, not as empty text");
+            check(st.get(EsphomeSatellite.KEY_MICROPHONE).text.equals("ok, 16000 Hz"), "state: microphone");
+
+            // buttons
+            ha.send(Msg.BUTTON_COMMAND, Msg.buttonCommand(EsphomeSatellite.KEY_RECORD_SAMPLE));
+            check(waitUntil(() -> fc.records == 1, 2000), "Record sample reaches the app");
+            ha.send(Msg.BUTTON_COMMAND, Msg.buttonCommand(EsphomeSatellite.KEY_CLEAR_SAMPLES));
+            check(waitUntil(() -> fc.clears == 1, 2000), "Clear samples reaches the app");
+            ha.send(Msg.BUTTON_COMMAND, Msg.buttonCommand(EsphomeSatellite.KEY_REMOVE_LAST_SAMPLE));
+            check(waitUntil(() -> fc.removals == 1, 2000), "Remove last sample reaches the app");
+            ha.drain();
+            ha.send(Msg.BUTTON_COMMAND, Msg.buttonCommand(EsphomeSatellite.KEY_TALK_NOW));
+            Frames.Frame f = ha.next(Msg.VOICE_ASSISTANT_REQUEST, 3000);
+            Msg.DeviceRequest vr = f == null ? null : Msg.parseVoiceRequest(f.payload);
+            check(vr != null && vr.start && (vr.flags & Msg.REQUEST_USE_WAKE_WORD) == 0, "Talk now starts a request without the wake word");
+            ha.send(Msg.VOICE_ASSISTANT_RESPONSE, Msg.voiceResponse(0, true)); // Home Assistant refuses, the run is over
+            waitUntil(() -> !rig.sat.isBusy(), 3000);
+            ha.drain();
+
+            // switch
+            ha.send(Msg.SWITCH_COMMAND, Msg.switchCommand(EsphomeSatellite.KEY_WAKE_DETECTION, false));
+            check(waitUntil(() -> !fc.wakeEnabled, 2000), "the switch turns wake word detection off");
+            Msg.EntityState s = nextState(ha, EsphomeSatellite.KEY_WAKE_DETECTION, 2000);
+            check(s != null && !s.on, "and the new state is sent back");
+            ha.send(Msg.SWITCH_COMMAND, Msg.switchCommand(EsphomeSatellite.KEY_WAKE_DETECTION, true));
+            check(waitUntil(() -> fc.wakeEnabled, 2000), "and back on");
+
+            // sliders
+            ha.send(Msg.NUMBER_COMMAND, Msg.numberCommand(EsphomeSatellite.KEY_SENSITIVITY, 80f));
+            check(waitUntil(() -> fc.sensitivity == 80, 2000), "sensitivity 80");
+            s = nextState(ha, EsphomeSatellite.KEY_SENSITIVITY, 2000);
+            check(s != null && s.number == 80f, "the sensitivity state follows");
+            ha.send(Msg.NUMBER_COMMAND, Msg.numberCommand(EsphomeSatellite.KEY_SENSITIVITY, 150f));
+            check(waitUntil(() -> fc.sensitivity == 100, 2000), "sensitivity is clamped to 100");
+            ha.send(Msg.NUMBER_COMMAND, Msg.numberCommand(EsphomeSatellite.KEY_SENSITIVITY, -5f));
+            check(waitUntil(() -> fc.sensitivity == 0, 2000), "and to 0");
+            ha.send(Msg.NUMBER_COMMAND, Msg.numberCommand(EsphomeSatellite.KEY_SENSITIVITY, Float.NaN));
+            ha.ping();
+            check(fc.sensitivity == 0, "not a number is ignored");
+            ha.send(Msg.NUMBER_COMMAND, Msg.numberCommand(EsphomeSatellite.KEY_MICROPHONE_GAIN, 3.5f));
+            check(waitUntil(() -> fc.gainTenths == 35, 2000), "gain 3.5 is 35 tenths");
+            s = nextState(ha, EsphomeSatellite.KEY_MICROPHONE_GAIN, 2000);
+            check(s != null && Math.abs(s.number - 3.5f) < 1e-6, "the gain state follows");
+            ha.send(Msg.NUMBER_COMMAND, Msg.numberCommand(EsphomeSatellite.KEY_MICROPHONE_GAIN, 0.2f));
+            check(waitUntil(() -> fc.gainTenths == 10, 2000), "gain is clamped to 1.0");
+            ha.send(Msg.NUMBER_COMMAND, Msg.numberCommand(EsphomeSatellite.KEY_MICROPHONE_GAIN, 99f));
+            check(waitUntil(() -> fc.gainTenths == 100, 2000), "and to 10");
+
+            // text
+            ha.send(Msg.TEXT_COMMAND, Msg.textCommand(EsphomeSatellite.KEY_WAKE_PHRASE, "  computer  "));
+            check(waitUntil(() -> "computer".equals(fc.wakePhrase), 2000), "the wake phrase is trimmed and set");
+            s = nextState(ha, EsphomeSatellite.KEY_WAKE_PHRASE, 2000);
+            check(s != null && s.text.equals("computer"), "the wake phrase state follows");
+            ha.send(Msg.TEXT_COMMAND, Msg.textCommand(EsphomeSatellite.KEY_WAKE_PHRASE, "   "));
+            ha.ping();
+            check(fc.wakePhrase.equals("computer"), "an empty phrase is ignored");
+            StringBuilder longText = new StringBuilder();
+            for (int i = 0; i < 60; i++) {
+                longText.append((char) ('a' + i % 26));
+            }
+            ha.send(Msg.TEXT_COMMAND, Msg.textCommand(EsphomeSatellite.KEY_WAKE_PHRASE, longText.toString()));
+            check(waitUntil(() -> fc.wakePhrase.length() == EsphomeSatellite.MAX_PHRASE_LENGTH, 2000),
+                    "a long phrase is cut to " + EsphomeSatellite.MAX_PHRASE_LENGTH + " characters");
+
+            // things that must not do anything
+            int records = fc.records;
+            ha.send(Msg.NUMBER_COMMAND, Msg.numberCommand(EsphomeSatellite.KEY_RECORD_SAMPLE, 1f)); // wrong kind for that key
+            ha.send(Msg.BUTTON_COMMAND, Msg.buttonCommand(EsphomeSatellite.KEY_SENSITIVITY)); // wrong kind again
+            ha.send(Msg.BUTTON_COMMAND, Msg.buttonCommand(0x12345678)); // no such entity
+            ha.send(Msg.SELECT_COMMAND, Msg.textCommand(EsphomeSatellite.KEY_WAKE_ENGINE, "Somewhere else"));
+            check(ha.ping(), "commands for the wrong kind of entity, or for none, leave the connection alone");
+            Thread.sleep(100);
+            check(fc.records == records && fc.sensitivity == 0 && rig.sat.wakeMode() == EsphomeSatellite.WAKE_LOCAL
+                    && fc.engine == -1, "and change nothing");
+
+            // changes made in the app arrive in Home Assistant
+            ha.drain();
+            fc.sensitivity = 20;
+            s = nextState(ha, EsphomeSatellite.KEY_SENSITIVITY, 2000);
+            check(s != null && s.number == 20f, "a change made on the phone is pushed");
+            fc.samples = 4;
+            fc.recordingStatus = "Sample 4 saved. Wake word is active";
+            fc.detections = 1;
+            fc.lastDetection = "sent to Home Assistant at 12:31:05";
+            Map<Integer, Msg.EntityState> pushed = pushedWithin(ha, 1000);
+            s = pushed.get(EsphomeSatellite.KEY_SAMPLES);
+            check(s != null && s.number == 4f, "the sample count is pushed");
+            s = pushed.get(EsphomeSatellite.KEY_RECORDING_STATUS);
+            check(s != null && !s.missing && s.text.startsWith("Sample 4 saved"), "the recording status is pushed");
+            s = pushed.get(EsphomeSatellite.KEY_DETECTIONS);
+            check(s != null && s.number == 1f, "detections are pushed");
+            s = pushed.get(EsphomeSatellite.KEY_LAST_DETECTION);
+            check(s != null && s.text.startsWith("sent to Home Assistant"), "the last detection is pushed");
+            check(pushed.size() == 4, "and nothing else with it: " + pushed.size() + " entities");
+
+            // quiet when nothing changes
+            ha.drain();
+            Thread.sleep(700);
+            boolean quiet = true;
+            Frames.Frame extra;
+            while ((extra = ha.frames.poll()) != null) {
+                quiet &= !isStateType(extra.type);
+            }
+            check(quiet, "nothing is sent while nothing changes");
+
+            // the live score is limited to two updates a second
+            ha.drain();
+            long t0 = System.currentTimeMillis();
+            int n = 0;
+            while (System.currentTimeMillis() - t0 < 1000) {
+                fc.liveScore = 10 + (n++ % 40);
+                Thread.sleep(15);
+            }
+            int scores = 0;
+            while ((extra = ha.frames.poll(300, TimeUnit.MILLISECONDS)) != null) {
+                if (extra.type == Msg.SENSOR_STATE && Msg.parseEntityState(extra.type, extra.payload).key == EsphomeSatellite.KEY_MATCH_SCORE) {
+                    scores++;
+                }
+            }
+            check(scores >= 1 && scores <= 3, "the live score is sent at most about twice a second: " + scores + " updates in 1 s");
+            fc.liveScore = -1;
+            s = nextState(ha, EsphomeSatellite.KEY_MATCH_SCORE, 2000);
+            check(s != null && s.missing, "and becomes missing when the detector stops");
+
+            // a client that did not subscribe gets nothing
+            FakeHa quietHa = rig.connect();
+            quietHa.drain();
+            fc.sensitivity = 33;
+            Thread.sleep(500);
+            boolean none = true;
+            while ((extra = quietHa.frames.poll()) != null) {
+                none &= !isStateType(extra.type);
+            }
+            check(none, "a client that did not subscribe to states gets none");
+            quietHa.close();
+
+            // a second subscriber gets the whole picture at once
+            FakeHa second = rig.connect();
+            Map<Integer, Msg.EntityState> again = subscribeStates(second);
+            check(again.size() == 12 && again.get(EsphomeSatellite.KEY_SENSITIVITY).number == 33f, "a second client sees the current state");
+            second.close();
+            ha.close();
+        } finally {
+            rig.close();
+        }
+
+        // a satellite without controls has no extra entities
+        Rig bare = new Rig(EsphomeSatellite.WAKE_LOCAL);
+        try {
+            FakeHa ha = bare.connect();
+            check(listEntities(ha).isEmpty(), "without controls there are only the satellite and the media player");
+            Map<Integer, Msg.EntityState> st = subscribeStates(ha);
+            check(st.isEmpty(), "and no entity states");
+            ha.send(Msg.BUTTON_COMMAND, Msg.buttonCommand(EsphomeSatellite.KEY_RECORD_SAMPLE));
+            check(ha.ping(), "commands are ignored politely");
+            ha.close();
+        } finally {
+            bare.close();
+        }
+    }
+
+    static void testLiveWakeEngine() throws Exception {
+        FakeControls fc = new FakeControls();
+        Rig rig = new Rig(EsphomeSatellite.WAKE_HOME_ASSISTANT, fc);
+        try {
+            check(!rig.sat.localWakeWord(), "starts with the wake word in Home Assistant");
+            FakeHa ha = rig.connectVoice();
+            Frames.Frame f = ha.next(Msg.VOICE_ASSISTANT_REQUEST, 3000);
+            Msg.DeviceRequest vr = f == null ? null : Msg.parseVoiceRequest(f.payload);
+            check(vr != null && vr.start && (vr.flags & Msg.REQUEST_USE_WAKE_WORD) != 0, "a pipeline waits for the wake word");
+            ha.send(Msg.VOICE_ASSISTANT_RESPONSE, Msg.voiceResponse(0, false));
+            check(waitUntil(() -> "waiting for wake word".equals(rig.sat.status.pipeline), 2000), "it is accepted");
+            Map<Integer, Msg.EntityState> st = subscribeStates(ha);
+            check(st.get(EsphomeSatellite.KEY_WAKE_ENGINE).text.equals(EsphomeSatellite.ENGINE_HOME_ASSISTANT), "the select shows Home Assistant");
+
+            // to this phone: the waiting pipeline is stopped and no new one starts
+            ha.drain();
+            ha.send(Msg.SELECT_COMMAND, Msg.textCommand(EsphomeSatellite.KEY_WAKE_ENGINE, EsphomeSatellite.ENGINE_PHONE));
+            f = ha.next(Msg.VOICE_ASSISTANT_REQUEST, 3000);
+            vr = f == null ? null : Msg.parseVoiceRequest(f.payload);
+            check(vr != null && !vr.start, "switching to this phone stops the pipeline that waits for the wake word");
+            check(rig.sat.localWakeWord() && rig.sat.wakeMode() == EsphomeSatellite.WAKE_LOCAL, "the detector on the phone takes over");
+            check(waitUntil(() -> fc.engine == EsphomeSatellite.WAKE_LOCAL, 2000), "the choice is handed to the app to remember");
+            Msg.EntityState s = nextState(ha, EsphomeSatellite.KEY_WAKE_ENGINE, 2000);
+            check(s != null && s.text.equals(EsphomeSatellite.ENGINE_PHONE), "and the select follows");
+            check(ha.none(Msg.VOICE_ASSISTANT_REQUEST, 1200), "no pipeline is started while the phone listens itself");
+            check(rig.sat.status.pipeline.equals("idle"), "the satellite is idle");
+
+            // the wake word on the phone still works
+            check(rig.sat.onWakeDetected("hey phone"), "a wake word heard on the phone starts a request");
+            f = ha.next(Msg.VOICE_ASSISTANT_REQUEST, 2000);
+            vr = f == null ? null : Msg.parseVoiceRequest(f.payload);
+            check(vr != null && vr.start && (vr.flags & Msg.REQUEST_USE_WAKE_WORD) == 0 && vr.wakeWordPhrase.equals("hey phone"),
+                    "that request skips the wake word stage");
+            ha.send(Msg.VOICE_ASSISTANT_RESPONSE, Msg.voiceResponse(0, true));
+            waitUntil(() -> !rig.sat.isBusy(), 3000);
+            ha.drain();
+
+            // and back to Home Assistant
+            ha.send(Msg.SELECT_COMMAND, Msg.textCommand(EsphomeSatellite.KEY_WAKE_ENGINE, EsphomeSatellite.ENGINE_HOME_ASSISTANT));
+            f = ha.next(Msg.VOICE_ASSISTANT_REQUEST, 3000);
+            vr = f == null ? null : Msg.parseVoiceRequest(f.payload);
+            check(vr != null && vr.start && (vr.flags & Msg.REQUEST_USE_WAKE_WORD) != 0, "switching back opens the wake word pipeline again");
+            check(!rig.sat.localWakeWord() && fc.engine == EsphomeSatellite.WAKE_HOME_ASSISTANT, "and the app is told");
+
+            // the screen of the app calls the same method directly
+            rig.sat.setWakeMode(EsphomeSatellite.WAKE_LOCAL);
+            check(rig.sat.localWakeWord(), "setWakeMode switches directly as well");
+            rig.sat.setWakeMode(42);
+            check(rig.sat.localWakeWord(), "a mode that does not exist is ignored");
+            ha.close();
+        } finally {
+            rig.close();
+        }
     }
 
     static void testPb() {
@@ -714,6 +1186,8 @@ final class EsphomeTests {
             check(e != null && (e.featureFlags & Msg.MPF_PLAY_MEDIA) != 0 && (e.featureFlags & Msg.MPF_VOLUME_SET) != 0
                     && (e.featureFlags & Msg.MPF_MEDIA_ANNOUNCE) != 0 && (e.featureFlags & Msg.MPF_PAUSE) != 0
                     && (e.featureFlags & Msg.MPF_STOP) != 0, "media player features");
+            check(e != null && (e.featureFlags & Msg.MPF_BROWSE_MEDIA) != 0 && Msg.MPF_BROWSE_MEDIA == (1 << 17),
+                    "the Browse media button is offered (feature bit 17, as every ESPHome media player reports)");
             check(ha.next(Msg.LIST_ENTITIES_DONE, 2000) != null, "entity list ends with Done");
 
             ha.send(Msg.SUBSCRIBE_STATES_REQUEST, Msg.empty());

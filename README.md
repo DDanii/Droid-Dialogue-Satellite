@@ -1,5 +1,7 @@
 # Droid Dialogue Satellite
 
+[Magyar változat](README.hu.md)
+
 A Home Assistant voice satellite for **old Android phones (Android 4.0 and newer, API 14)**.
 Home Assistant sees the phone like any other voice satellite: it streams your voice after the wake word and
 plays the spoken reply. There are two ways to connect it, picked in the app:
@@ -65,10 +67,11 @@ or copy it to the phone and open it (allow "Unknown sources" in the settings fir
 5. Wake word **in Home Assistant**: choose that option in the app before **Start**, install openWakeWord in Home
    Assistant (add-on or container, added as a Wyoming device) and choose it, and a wake word, in the Assist
    pipeline. The phone then streams its microphone continuously; the recording controls are switched off.
+   You can also switch between the two with the **Wake word engine** select in Home Assistant.
 
 **Talk now** starts a request without the wake word, which is handy to check the Home Assistant side first.
 Reply volume follows the media volume keys. **Microphone gain** helps phones with a quiet mic. The connection
-type and the wake word place apply the next time you tap **Start**.
+type applies the next time you tap **Start**; the place of the wake word switches at once.
 
 ### What you get in Home Assistant
 
@@ -76,19 +79,42 @@ type and the wake word place apply the next time you tap **Start**.
   `assist_satellite.start_conversation`, plus the usual "talk to the pipeline" flow. Follow-up questions
   continue the conversation when the pipeline asks for it.
 - The **media player**: play, pause, stop, volume and mute, state pushed to Home Assistant, and
-  `media_player.play_media` and `tts.speak` can target it. Spoken replies and announcements are played from
+  `media_player.play_media` and `tts.speak` can target it, and the **Browse media** button of the player works
+  (it plays what you pick from Home Assistant's media sources, such as local media). Spoken replies and announcements are played from
   the URL Home Assistant gives, so the same notes as for DLNA apply: the phone must be able to open that
   address (set Home Assistant's **Internal URL** to a plain `http://` address with an IP address, since old
   Android cannot look up `.local` names or use modern TLS), and it plays what Android's own player can decode
   (MP3, WAV, AAC, Ogg, FLAC on Android 3.1 and newer).
 - The **log** of the phone, in the ESPHome device's log view.
+- The **settings and the wake word samples**, as buttons, sliders and sensors (next section).
 - While anything plays, the on-phone wake word is switched off, so the phone does not listen to itself.
+
+### Settings and samples from Home Assistant
+
+The device page in Home Assistant also holds everything that the settings screen of the app has, so you can
+record and clear the wake word samples without touching the phone:
+
+- **Buttons:** **Record sample**, **Clear samples**, **Remove last sample**, and **Talk now**.
+- **Settings:** **Wake word detection** (a switch), **Sensitivity** (a slider, 0 to 100), **Microphone gain**
+  (a slider, 1 to 10 times), **Wake phrase** (a text) and **Wake word engine** (a select: *On this phone* or
+  *Home Assistant (openWakeWord)*, which switches at once, without a restart).
+- **Diagnostics:** **Samples**, **Match threshold**, **Live match score** (off until you enable it, because it
+  changes all the time; it updates at most twice a second, so enable it while tuning), **Detections**, and the
+  texts **Recording status**, **Last detection** and **Microphone**.
+
+To record a sample from Home Assistant press **Record sample**. The recording starts three seconds later, to give
+you time to get to the phone and get ready, and lasts three seconds: say the phrase near the phone. **Recording
+status** follows the steps ("Recording starts in 3 seconds", "Recording for 3 seconds. Say the phrase now",
+"Sample 2 saved. Record 1 more"). You need at least three samples, so repeat it. If one went wrong, **Remove last
+sample** takes it away. Whatever you change there is saved on the phone at once and shows on the phone's screen,
+and the other way round.
 
 ### Security
 
 The API runs without encryption and without a password, like an ESPHome device that has neither configured,
 and so does the Wyoming connection. Anyone on your network can connect to the port. They can then subscribe as
-the voice assistant, and receive the audio the phone streams, and they can make the phone play a stream. In
+the voice assistant, and receive the audio the phone streams, they can make the phone play a stream, and they
+can change every setting or clear the samples. In
 the **In Home Assistant** wake mode the phone streams all the time, so that is the more sensitive setting.
 Use it on a network you trust, and do not expose the port to the internet.
 
@@ -139,6 +165,11 @@ Be aware of these before you spend an evening on it:
   sends the request the way ESPHome devices do, and Home Assistant should use the wake word of the pipeline;
   if your version asks for the wake word somewhere else, that mode will not work yet. The on-phone mode does
   not depend on it.
+- **The settings and sample entities.** The messages for buttons, a switch, sliders, a select, a text and sensors
+  are tested against the same fake Home Assistant, but how a real Home Assistant draws them (names, grouping, the
+  disabled live score) has not been seen, and neither has recording by button on a real phone. The microphone part
+  of the app (`MicCapture`, which owns the samples) is Android only and has no desktop test: it is compiled
+  against stubs, not run.
 - **Other places.** A real phone, CPU and battery use of the always-on streaming mode on a weak phone, the real
   Android build (the SDK `d8` and `aapt2` steps run only in GitHub Actions or `build-in-workspace.sh`, not
   where this was written), and old phones other than the Xperia E1 target.
@@ -182,7 +213,9 @@ Android only updates an app in place when it is signed with the same key.
   `voice assistant request`, streams the microphone as audio messages, follows the pipeline events and plays
   the reply URL from the `tts end` event. `Mdns` answers `_esphomelib._tcp` queries so Home Assistant can
   discover the phone. With the wake word in Home Assistant it starts a request with the wake word flag and
-  streams the microphone all the time, and re-arms after each run.
+  streams the microphone all the time, and re-arms after each run. `DeviceControls` is how the app shows its
+  settings and samples to the satellite, which turns them into entities (`AppControls` in `app/` implements it);
+  it pushes a new state whenever a value changes, on the phone or in Home Assistant.
 - `core/`: the Wyoming protocol and the Wyoming satellite state machine. Home Assistant connects to the phone. It sends
   `describe`, the phone answers with `info` (a satellite called "Droid Dialogue <model>"), and Home Assistant
   keeps the link alive with `ping` and `pong`. On the wake word the phone sends `detection`, `run-pipeline`
@@ -211,6 +244,8 @@ connected, and stops when Home Assistant has the transcript.
   does not support encryption. Leave the key empty; if the device was added with a key, remove it and add it again.
 - *The wake word in Home Assistant mode never fires:* the status shows a *Problem* line when Home Assistant
   reports that it has no wake word engine. Install openWakeWord and select it in the pipeline.
+- *Record sample from Home Assistant does nothing:* the satellite has to be running. Look at **Recording
+  status**, and at **Microphone** if it never gets past "Recording starts in 3 seconds".
 - *Home Assistant cannot connect:* check the address, port and that both are on the same network; some
   routers isolate Wi-Fi clients from each other.
 - *Microphone unavailable:* another app is using the mic, or the permission was denied.

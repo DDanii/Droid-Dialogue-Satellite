@@ -103,6 +103,7 @@ public class SatelliteService extends Service {
                 ? EsphomeSatellite.WAKE_HOME_ASSISTANT : EsphomeSatellite.WAKE_LOCAL;
         EsphomeSatellite sat = new EsphomeSatellite(node, friendly, mac, modelName(), APP_VERSION, backend, wake, Config.wakeName);
         esphome = sat;
+        sat.setControls(new AppControls(getSharedPreferences("wl", MODE_PRIVATE)));
         sat.start();
 
         ApiServer s = new ApiServer(sat);

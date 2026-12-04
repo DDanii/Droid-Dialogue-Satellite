@@ -66,6 +66,20 @@ final class Config {
                 .commit();
     }
 
+    /**
+     * Saves only what can change while the service runs (from Home Assistant), and nothing else: the user may
+     * have picked something in the settings screen that is meant to apply at the next Start.
+     */
+    static void saveRuntime(SharedPreferences p) {
+        p.edit()
+                .putInt("wakeMode", wakeMode)
+                .putString("wakeName", wakeName)
+                .putBoolean("wakeEnabled", wakeEnabled)
+                .putInt("sensitivity", sensitivity)
+                .putInt("gainTenths", gainTenths)
+                .apply();
+    }
+
     /** The port of the connection type in use. */
     static int activePort() {
         return connection == CONN_ESPHOME ? apiPort : port;

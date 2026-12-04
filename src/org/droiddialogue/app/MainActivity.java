@@ -46,6 +46,7 @@ public class MainActivity extends Activity {
     private CheckBox speakerCheck;
     private RadioButton connEsphome;
     private RadioButton connWyoming;
+    private RadioGroup wakeGroup;
     private RadioButton wakePhone;
     private RadioButton wakeHa;
     private Button recordBtn;
@@ -142,8 +143,8 @@ public class MainActivity extends Activity {
         portEdit.setText(String.valueOf(Config.activePort()));
         root.addView(portEdit);
 
-        root.addView(label("Where the wake word is heard (ESPHome API only, applies at the next Start)"));
-        RadioGroup wakeGroup = new RadioGroup(this);
+        root.addView(label("Where the wake word is heard (ESPHome API only)"));
+        wakeGroup = new RadioGroup(this);
         wakePhone = new RadioButton(this);
         wakePhone.setId(201);
         wakePhone.setText("On this phone, with your own recorded phrase");
@@ -156,6 +157,12 @@ public class MainActivity extends Activity {
         wakeGroup.setOnCheckedChangeListener(new RadioGroup.OnCheckedChangeListener() {
             public void onCheckedChanged(RadioGroup g, int id) {
                 Config.wakeMode = id == 202 ? Config.WAKE_IN_HOME_ASSISTANT : Config.WAKE_ON_PHONE;
+                VoiceCore running = Shared.core;
+                if (running instanceof EsphomeSatellite) {
+                    // takes effect at once, without a restart
+                    ((EsphomeSatellite) running).setWakeMode(id == 202
+                            ? EsphomeSatellite.WAKE_HOME_ASSISTANT : EsphomeSatellite.WAKE_LOCAL);
+                }
                 applyMode();
             }
         });
@@ -403,7 +410,28 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------------ status display
 
+    /** Home Assistant can change the settings while this screen is open, show what is really set. */
+    private void syncWidgetsFromConfig() {
+        if (!sensBar.isPressed() && sensBar.getProgress() != Config.sensitivity) {
+            sensBar.setProgress(Config.sensitivity);
+        }
+        if (!gainBar.isPressed() && gainBar.getProgress() != Config.gainTenths - 10) {
+            gainBar.setProgress(Config.gainTenths - 10);
+        }
+        if (wakeCheck.isChecked() != Config.wakeEnabled) {
+            wakeCheck.setChecked(Config.wakeEnabled);
+        }
+        if (!nameEdit.hasFocus() && !nameEdit.getText().toString().equals(Config.wakeName)) {
+            nameEdit.setText(Config.wakeName);
+        }
+        int want = Config.wakeMode == Config.WAKE_IN_HOME_ASSISTANT ? 202 : 201;
+        if (wakeGroup.getCheckedRadioButtonId() != want) {
+            wakeGroup.check(want);
+        }
+    }
+
     private void refresh() {
+        syncWidgetsFromConfig();
         VoiceCore c = Shared.core;
         Status st = c == null ? null : c.status();
         boolean esphome = c instanceof EsphomeSatellite;

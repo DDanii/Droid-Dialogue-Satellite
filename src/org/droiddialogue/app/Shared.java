@@ -19,6 +19,9 @@ final class Shared {
 
     static volatile boolean enrollRequested;
     static volatile boolean clearRequested;
+    static volatile boolean removeLastRequested;
+    /** How long to wait before a requested recording starts, so whoever asked can get ready. Read once per request. */
+    static volatile int enrollDelayMs;
     static volatile String enrollMsg = "";
     static volatile int templateCount;
     static volatile double threshold;

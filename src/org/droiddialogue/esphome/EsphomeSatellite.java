@@ -6,6 +6,7 @@ import org.droiddialogue.core.VoiceCore;
 import org.droiddialogue.dlna.MediaBackend;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -20,7 +21,10 @@ import java.util.concurrent.TimeUnit;
  *  - a voice satellite (assist_satellite): the phone asks Home Assistant to run an Assist pipeline,
  *    streams the microphone, and plays the reply from the URL Home Assistant sends; Home Assistant can
  *    also announce things and start conversations;
- *  - a media player ("Speaker") that plays URLs with the same backend.
+ *  - a media player ("Speaker") that plays URLs with the same backend;
+ *  - when a DeviceControls is set, the settings and the wake word samples of the phone as plain ESPHome
+ *    entities: buttons (record a sample, clear the samples, remove the last one, talk now), a switch, two
+ *    sliders, a text and a select for the settings, and sensors that tell what the detector does.
  *
  * Two ways to detect the wake word: on this phone (the recorded phrase, see the wake package), or in
  * Home Assistant (openWakeWord): the phone then keeps a pipeline open that starts at the wake word
@@ -43,6 +47,29 @@ public final class EsphomeSatellite implements VoiceCore, ApiServer.Handler {
     public static final String MEDIA_OBJECT_ID = "speaker";
     public static final String LOCAL_WAKE_ID = "phone";
 
+    /** The keys of the entities (ESPHome derives them from a hash of the name, we use fixed numbers). */
+    public static final int KEY_RECORD_SAMPLE = 0x44445310;
+    public static final int KEY_CLEAR_SAMPLES = 0x44445311;
+    public static final int KEY_REMOVE_LAST_SAMPLE = 0x44445312;
+    public static final int KEY_TALK_NOW = 0x44445313;
+    public static final int KEY_WAKE_DETECTION = 0x44445320;
+    public static final int KEY_SENSITIVITY = 0x44445330;
+    public static final int KEY_MICROPHONE_GAIN = 0x44445331;
+    public static final int KEY_WAKE_ENGINE = 0x44445340;
+    public static final int KEY_WAKE_PHRASE = 0x44445350;
+    public static final int KEY_SAMPLES = 0x44445360;
+    public static final int KEY_MATCH_THRESHOLD = 0x44445361;
+    public static final int KEY_MATCH_SCORE = 0x44445362;
+    public static final int KEY_DETECTIONS = 0x44445363;
+    public static final int KEY_RECORDING_STATUS = 0x44445370;
+    public static final int KEY_LAST_DETECTION = 0x44445371;
+    public static final int KEY_MICROPHONE = 0x44445372;
+
+    /** The options of the "Wake word engine" select. */
+    public static final String ENGINE_PHONE = "On this phone";
+    public static final String ENGINE_HOME_ASSISTANT = "Home Assistant (openWakeWord)";
+    public static final int MAX_PHRASE_LENGTH = 40;
+
     private static final int IDLE = 0;
     private static final int STARTING = 1;
     private static final int STREAMING = 2;
@@ -59,13 +86,49 @@ public final class EsphomeSatellite implements VoiceCore, ApiServer.Handler {
 
     public final Status status = new Status();
 
+    private static final int K_BUTTON = 0;
+    private static final int K_SWITCH = 1;
+    private static final int K_NUMBER = 2;
+    private static final int K_SELECT = 3;
+    private static final int K_TEXT = 4;
+    private static final int K_SENSOR = 5;
+    private static final int K_TEXT_SENSOR = 6;
+
+    /** One entity besides the media player. */
+    private static final class Ent {
+        final int kind;
+        final String id;
+        final int key;
+        final String name;
+        final String icon;
+        final int category;
+        /** The state message sent last (worker thread only), and when. */
+        byte[] last;
+        long lastAt;
+        /** Do not send the state more often than this. */
+        long minIntervalMs;
+        boolean disabledByDefault;
+
+        Ent(int kind, String id, int key, String name, String icon, int category) {
+            this.kind = kind;
+            this.id = id;
+            this.key = key;
+            this.name = name;
+            this.icon = icon;
+            this.category = category;
+        }
+    }
+
+    private final List<Ent> ents = new ArrayList<Ent>();
+    private volatile DeviceControls controls;
+
     private final String name;
     private final String friendlyName;
     private final String mac;
     private final String model;
     private final String appVersion;
     private final MediaBackend media;
-    private final int wakeMode;
+    private volatile int wakeMode;
     private volatile String wakeName = "";
 
     private final Set<ApiConnection> conns = new LinkedHashSet<ApiConnection>();
@@ -156,7 +219,74 @@ public final class EsphomeSatellite implements VoiceCore, ApiServer.Handler {
             } catch (RuntimeException e) {
                 Dbg.d("ESPHome: worker error: " + e);
             }
+            try {
+                pushEntityStates();
+            } catch (RuntimeException e) {
+                Dbg.d("ESPHome: cannot send entity states: " + e);
+            }
         }
+    }
+
+    /**
+     * Shows the settings and the samples to Home Assistant as entities. Call before start(). Without
+     * this the device has only the satellite and the media player.
+     */
+    public void setControls(DeviceControls c) {
+        ents.clear();
+        controls = c;
+        if (c == null) {
+            return;
+        }
+        ents.add(new Ent(K_BUTTON, "record_sample", KEY_RECORD_SAMPLE, "Record sample", "mdi:microphone-plus", Msg.CATEGORY_CONFIG));
+        ents.add(new Ent(K_BUTTON, "clear_samples", KEY_CLEAR_SAMPLES, "Clear samples", "mdi:delete-sweep", Msg.CATEGORY_CONFIG));
+        ents.add(new Ent(K_BUTTON, "remove_last_sample", KEY_REMOVE_LAST_SAMPLE, "Remove last sample", "mdi:undo", Msg.CATEGORY_CONFIG));
+        ents.add(new Ent(K_BUTTON, "talk_now", KEY_TALK_NOW, "Talk now", "mdi:message-processing", Msg.CATEGORY_NONE));
+        ents.add(new Ent(K_SWITCH, "wake_word_detection", KEY_WAKE_DETECTION, "Wake word detection", "mdi:ear-hearing", Msg.CATEGORY_CONFIG));
+        ents.add(new Ent(K_NUMBER, "sensitivity", KEY_SENSITIVITY, "Sensitivity", "mdi:tune", Msg.CATEGORY_CONFIG));
+        ents.add(new Ent(K_NUMBER, "microphone_gain", KEY_MICROPHONE_GAIN, "Microphone gain", "mdi:microphone", Msg.CATEGORY_CONFIG));
+        ents.add(new Ent(K_SELECT, "wake_word_engine", KEY_WAKE_ENGINE, "Wake word engine", "mdi:cog", Msg.CATEGORY_CONFIG));
+        ents.add(new Ent(K_TEXT, "wake_phrase", KEY_WAKE_PHRASE, "Wake phrase", "mdi:format-text", Msg.CATEGORY_CONFIG));
+        ents.add(new Ent(K_SENSOR, "samples", KEY_SAMPLES, "Samples", "mdi:counter", Msg.CATEGORY_DIAGNOSTIC));
+        ents.add(new Ent(K_SENSOR, "match_threshold", KEY_MATCH_THRESHOLD, "Match threshold", "mdi:target", Msg.CATEGORY_DIAGNOSTIC));
+        Ent score = new Ent(K_SENSOR, "match_score", KEY_MATCH_SCORE, "Live match score", "mdi:chart-line", Msg.CATEGORY_DIAGNOSTIC);
+        score.disabledByDefault = true; // changes all the time, Home Assistant would record every change
+        score.minIntervalMs = 500;
+        ents.add(score);
+        ents.add(new Ent(K_SENSOR, "detections", KEY_DETECTIONS, "Detections", "mdi:counter", Msg.CATEGORY_DIAGNOSTIC));
+        ents.add(new Ent(K_TEXT_SENSOR, "recording_status", KEY_RECORDING_STATUS, "Recording status", "mdi:record-rec", Msg.CATEGORY_DIAGNOSTIC));
+        ents.add(new Ent(K_TEXT_SENSOR, "last_detection", KEY_LAST_DETECTION, "Last detection", "mdi:clock-outline", Msg.CATEGORY_DIAGNOSTIC));
+        ents.add(new Ent(K_TEXT_SENSOR, "microphone", KEY_MICROPHONE, "Microphone", "mdi:microphone-message", Msg.CATEGORY_DIAGNOSTIC));
+    }
+
+    /**
+     * Changes where the wake word is heard while the phone runs: WAKE_LOCAL (the recorded phrase, on this
+     * phone) or WAKE_HOME_ASSISTANT (openWakeWord, the phone streams the microphone).
+     */
+    public void setWakeMode(int mode) {
+        if (mode != WAKE_LOCAL && mode != WAKE_HOME_ASSISTANT) {
+            return;
+        }
+        synchronized (this) {
+            if (mode == wakeMode) {
+                return;
+            }
+            wakeMode = mode;
+            failStreak = 0;
+            haUnavailable = false;
+            rearmAt = System.currentTimeMillis();
+            if (phase != IDLE && wakeStage) {
+                endRunLocked(true); // a run that only waits for the wake word goes away
+            }
+        }
+        Dbg.d("ESPHome: the wake word is now heard " + (mode == WAKE_LOCAL ? "on this phone" : "by Home Assistant"));
+        DeviceControls dc = controls;
+        if (dc != null) {
+            dc.setWakeEngine(mode);
+        }
+    }
+
+    public int wakeMode() {
+        return wakeMode;
     }
 
     private void post(Runnable r) {
@@ -294,12 +424,21 @@ public final class EsphomeSatellite implements VoiceCore, ApiServer.Handler {
                     c.send(Msg.LIST_ENTITIES_MEDIA_PLAYER,
                             Msg.listMediaPlayer(MEDIA_OBJECT_ID, MEDIA_KEY, "Speaker", MEDIA_FEATURES));
                 }
+                for (int i = 0; i < ents.size(); i++) {
+                    sendEntityList(c, ents.get(i));
+                }
                 c.send(Msg.LIST_ENTITIES_DONE, Msg.empty());
                 break;
             case Msg.SUBSCRIBE_STATES_REQUEST:
                 c.statesSubscribed = true;
                 if (media != null) {
                     c.send(Msg.MEDIA_PLAYER_STATE, mediaStateMessage());
+                }
+                for (int i = 0; i < ents.size(); i++) {
+                    Ent e = ents.get(i);
+                    if (e.kind != K_BUTTON) {
+                        c.send(stateType(e), stateMessage(e));
+                    }
                 }
                 break;
             case Msg.SUBSCRIBE_LOGS_REQUEST:
@@ -311,6 +450,20 @@ public final class EsphomeSatellite implements VoiceCore, ApiServer.Handler {
             case Msg.MEDIA_PLAYER_COMMAND:
                 handleMediaCommand(Msg.parseMediaCommand(payload));
                 break;
+            case Msg.BUTTON_COMMAND:
+            case Msg.SWITCH_COMMAND:
+            case Msg.NUMBER_COMMAND:
+            case Msg.SELECT_COMMAND:
+            case Msg.TEXT_COMMAND: {
+                final int commandType = type;
+                final Msg.EntityCommand command = Msg.parseEntityCommand(type, payload);
+                post(new Runnable() {
+                    public void run() {
+                        applyEntityCommand(commandType, command);
+                    }
+                });
+                break;
+            }
             case Msg.SUBSCRIBE_VOICE_ASSISTANT:
                 handleVoiceSubscribe(c, Msg.parseSubscribeVoice(payload));
                 break;
@@ -342,10 +495,250 @@ public final class EsphomeSatellite implements VoiceCore, ApiServer.Handler {
         }
     }
 
+    // ------------------------------------------------------------------ settings and samples as entities
+
+    private String wakePhrase() {
+        DeviceControls dc = controls;
+        String p = dc == null ? wakeName : dc.wakePhrase();
+        return p == null ? "" : p;
+    }
+
+    private void sendEntityList(ApiConnection c, Ent e) {
+        switch (e.kind) {
+            case K_BUTTON:
+                c.send(Msg.LIST_ENTITIES_BUTTON, Msg.listButton(e.id, e.key, e.name, e.icon, e.category));
+                break;
+            case K_SWITCH:
+                c.send(Msg.LIST_ENTITIES_SWITCH, Msg.listSwitch(e.id, e.key, e.name, e.icon, e.category));
+                break;
+            case K_NUMBER:
+                if (e.key == KEY_SENSITIVITY) {
+                    c.send(Msg.LIST_ENTITIES_NUMBER, Msg.listNumber(e.id, e.key, e.name, e.icon, 0f, 100f, 1f, "",
+                            Msg.NUMBER_MODE_SLIDER, e.category));
+                } else {
+                    c.send(Msg.LIST_ENTITIES_NUMBER, Msg.listNumber(e.id, e.key, e.name, e.icon, 1f, 10f, 0.1f, "x",
+                            Msg.NUMBER_MODE_SLIDER, e.category));
+                }
+                break;
+            case K_SELECT:
+                c.send(Msg.LIST_ENTITIES_SELECT, Msg.listSelect(e.id, e.key, e.name, e.icon,
+                        Arrays.asList(ENGINE_PHONE, ENGINE_HOME_ASSISTANT), e.category));
+                break;
+            case K_TEXT:
+                c.send(Msg.LIST_ENTITIES_TEXT, Msg.listText(e.id, e.key, e.name, e.icon, 1, MAX_PHRASE_LENGTH, e.category));
+                break;
+            case K_SENSOR: {
+                int decimals = e.key == KEY_SAMPLES || e.key == KEY_DETECTIONS ? 0 : 1;
+                int stateClass = e.key == KEY_DETECTIONS ? Msg.STATE_CLASS_TOTAL_INCREASING : Msg.STATE_CLASS_MEASUREMENT;
+                c.send(Msg.LIST_ENTITIES_SENSOR, Msg.listSensor(e.id, e.key, e.name, e.icon, "", decimals, stateClass,
+                        e.disabledByDefault, e.category));
+                break;
+            }
+            default:
+                c.send(Msg.LIST_ENTITIES_TEXT_SENSOR, Msg.listTextSensor(e.id, e.key, e.name, e.icon, e.category));
+                break;
+        }
+    }
+
+    private static int stateType(Ent e) {
+        switch (e.kind) {
+            case K_SWITCH:
+                return Msg.SWITCH_STATE;
+            case K_NUMBER:
+                return Msg.NUMBER_STATE;
+            case K_SELECT:
+                return Msg.SELECT_STATE;
+            case K_TEXT:
+                return Msg.TEXT_STATE;
+            case K_SENSOR:
+                return Msg.SENSOR_STATE;
+            default:
+                return Msg.TEXT_SENSOR_STATE;
+        }
+    }
+
+    private static float oneDecimal(double v) {
+        return Math.round(v * 10.0) / 10f;
+    }
+
+    private byte[] textOrMissing(int key, String text) {
+        return text == null || text.length() == 0 ? Msg.textState(key, "", true) : Msg.textState(key, text, false);
+    }
+
+    /** The current state of an entity as the message Home Assistant gets. Not for buttons. */
+    private byte[] stateMessage(Ent e) {
+        DeviceControls dc = controls;
+        switch (e.key) {
+            case KEY_WAKE_DETECTION:
+                return Msg.switchState(e.key, dc.wakeEnabled());
+            case KEY_SENSITIVITY:
+                return Msg.numberState(e.key, dc.sensitivity(), false);
+            case KEY_MICROPHONE_GAIN:
+                return Msg.numberState(e.key, dc.gainTenths() / 10f, false);
+            case KEY_WAKE_ENGINE:
+                return Msg.textState(e.key, wakeMode == WAKE_HOME_ASSISTANT ? ENGINE_HOME_ASSISTANT : ENGINE_PHONE, false);
+            case KEY_WAKE_PHRASE:
+                return Msg.textState(e.key, dc.wakePhrase(), false);
+            case KEY_SAMPLES:
+                return Msg.sensorState(e.key, dc.sampleCount(), false);
+            case KEY_MATCH_THRESHOLD: {
+                double t = dc.threshold();
+                boolean missing = !(t > 0 && t < 1e9);
+                return Msg.sensorState(e.key, missing ? 0f : oneDecimal(t), missing);
+            }
+            case KEY_MATCH_SCORE: {
+                double v = dc.liveScore();
+                boolean missing = !(v >= 0 && v < 1e9);
+                return Msg.sensorState(e.key, missing ? 0f : oneDecimal(v), missing);
+            }
+            case KEY_DETECTIONS:
+                return Msg.sensorState(e.key, dc.detections(), false);
+            case KEY_RECORDING_STATUS:
+                return textOrMissing(e.key, dc.recordingStatus());
+            case KEY_LAST_DETECTION:
+                return textOrMissing(e.key, dc.lastDetection());
+            default:
+                return textOrMissing(e.key, dc.microphone());
+        }
+    }
+
+    /** Sends the entities whose state changed to every client that subscribed to states. Worker thread. */
+    private void pushEntityStates() {
+        if (ents.isEmpty() || controls == null) {
+            return;
+        }
+        List<ApiConnection> subscribers = new ArrayList<ApiConnection>();
+        synchronized (this) {
+            for (ApiConnection c : conns) {
+                if (c.statesSubscribed && !c.isClosed()) {
+                    subscribers.add(c);
+                }
+            }
+        }
+        if (subscribers.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < ents.size(); i++) {
+            Ent e = ents.get(i);
+            if (e.kind == K_BUTTON) {
+                continue;
+            }
+            byte[] m = stateMessage(e);
+            if (Arrays.equals(m, e.last)) {
+                continue;
+            }
+            if (e.last != null && e.minIntervalMs > 0 && now - e.lastAt < e.minIntervalMs) {
+                continue;
+            }
+            e.last = m;
+            e.lastAt = now;
+            int type = stateType(e);
+            for (int j = 0; j < subscribers.size(); j++) {
+                subscribers.get(j).send(type, m);
+            }
+        }
+    }
+
+    private Ent entity(int key, int kind) {
+        for (int i = 0; i < ents.size(); i++) {
+            Ent e = ents.get(i);
+            if (e.key == key && e.kind == kind) {
+                return e;
+            }
+        }
+        return null;
+    }
+
+    private static int clamp(int v, int lo, int hi) {
+        return v < lo ? lo : (v > hi ? hi : v);
+    }
+
+    /** Home Assistant pressed a button or changed a value. Worker thread. */
+    private void applyEntityCommand(int type, Msg.EntityCommand c) {
+        DeviceControls dc = controls;
+        if (dc == null) {
+            return;
+        }
+        int kind;
+        switch (type) {
+            case Msg.BUTTON_COMMAND:
+                kind = K_BUTTON;
+                break;
+            case Msg.SWITCH_COMMAND:
+                kind = K_SWITCH;
+                break;
+            case Msg.NUMBER_COMMAND:
+                kind = K_NUMBER;
+                break;
+            case Msg.SELECT_COMMAND:
+                kind = K_SELECT;
+                break;
+            default:
+                kind = K_TEXT;
+                break;
+        }
+        Ent e = entity(c.key, kind);
+        if (e == null) {
+            Dbg.d("ESPHome API: a command for an entity we do not have (key " + c.key + ")");
+            return;
+        }
+        switch (e.key) {
+            case KEY_RECORD_SAMPLE:
+                dc.recordSample();
+                break;
+            case KEY_CLEAR_SAMPLES:
+                dc.clearSamples();
+                break;
+            case KEY_REMOVE_LAST_SAMPLE:
+                dc.removeLastSample();
+                break;
+            case KEY_TALK_NOW:
+                if (!onWakeDetected(wakePhrase())) {
+                    Dbg.d("ESPHome: talk now ignored, Home Assistant is not connected or a request is running");
+                }
+                break;
+            case KEY_WAKE_DETECTION:
+                dc.setWakeEnabled(c.on);
+                break;
+            case KEY_SENSITIVITY:
+                if (!Float.isNaN(c.number)) {
+                    dc.setSensitivity(clamp(Math.round(c.number), 0, 100));
+                }
+                break;
+            case KEY_MICROPHONE_GAIN:
+                if (!Float.isNaN(c.number)) {
+                    dc.setGainTenths(clamp(Math.round(c.number * 10f), 10, 100));
+                }
+                break;
+            case KEY_WAKE_ENGINE:
+                if (ENGINE_HOME_ASSISTANT.equals(c.text)) {
+                    setWakeMode(WAKE_HOME_ASSISTANT);
+                } else if (ENGINE_PHONE.equals(c.text)) {
+                    setWakeMode(WAKE_LOCAL);
+                } else {
+                    Dbg.d("ESPHome API: unknown wake word engine '" + c.text + "'");
+                }
+                break;
+            case KEY_WAKE_PHRASE: {
+                String phrase = c.text == null ? "" : c.text.trim();
+                if (phrase.length() > MAX_PHRASE_LENGTH) {
+                    phrase = phrase.substring(0, MAX_PHRASE_LENGTH).trim();
+                }
+                if (phrase.length() > 0) {
+                    dc.setWakePhrase(phrase);
+                }
+                break;
+            }
+            default:
+                break;
+        }
+    }
+
     // ------------------------------------------------------------------ descriptions
 
     private static final int MEDIA_FEATURES = Msg.MPF_PAUSE | Msg.MPF_VOLUME_SET | Msg.MPF_VOLUME_MUTE
-            | Msg.MPF_PLAY_MEDIA | Msg.MPF_STOP | Msg.MPF_PLAY | Msg.MPF_MEDIA_ANNOUNCE;
+            | Msg.MPF_PLAY_MEDIA | Msg.MPF_STOP | Msg.MPF_PLAY | Msg.MPF_MEDIA_ANNOUNCE | Msg.MPF_BROWSE_MEDIA;
 
     Msg.DeviceInfo deviceInfo() {
         Msg.DeviceInfo d = new Msg.DeviceInfo();
@@ -411,8 +804,9 @@ public final class EsphomeSatellite implements VoiceCore, ApiServer.Handler {
         List<Msg.WakeWord> available = new ArrayList<Msg.WakeWord>();
         List<String> active = new ArrayList<String>();
         int max = 0;
-        if (wakeMode == WAKE_LOCAL && wakeName.length() > 0) {
-            available.add(new Msg.WakeWord(LOCAL_WAKE_ID, wakeName));
+        String phrase = wakePhrase();
+        if (wakeMode == WAKE_LOCAL && phrase.length() > 0) {
+            available.add(new Msg.WakeWord(LOCAL_WAKE_ID, phrase));
             active.add(LOCAL_WAKE_ID);
             max = 1;
         }

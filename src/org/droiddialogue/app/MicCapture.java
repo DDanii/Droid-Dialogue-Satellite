@@ -46,6 +46,8 @@ final class MicCapture extends Thread {
     private short[] enrollBuf;
     private int enrollPos;
     private boolean enrolling;
+    /** When a requested recording starts (0: none is waiting). */
+    private long enrollStartAt;
     private boolean wasBusy;
     private long cooldownUntil;
 
@@ -199,12 +201,42 @@ final class MicCapture extends Thread {
             applyTemplates();
             Shared.enrollMsg = "All samples cleared";
         }
-        if (Shared.enrollRequested && !enrolling) {
+        if (Shared.removeLastRequested) {
+            Shared.removeLastRequested = false;
+            if (templates.isEmpty()) {
+                Shared.enrollMsg = "There are no samples to remove";
+            } else {
+                templates.remove(templates.size() - 1);
+                String saved = "";
+                if (templates.isEmpty()) {
+                    file.delete();
+                } else {
+                    try {
+                        TemplateStore.save(templates, file);
+                    } catch (IOException e) {
+                        saved = " (could not write to storage: " + e.getMessage() + ")";
+                    }
+                }
+                applyTemplates();
+                Shared.enrollMsg = "Last sample removed, " + templates.size() + " left" + saved;
+            }
+        }
+        if (Shared.enrollRequested && !enrolling && enrollStartAt == 0) {
             Shared.enrollRequested = false;
+            int delay = Shared.enrollDelayMs;
+            Shared.enrollDelayMs = 0;
+            enrollStartAt = System.currentTimeMillis() + delay;
+        }
+        if (enrollStartAt != 0 && System.currentTimeMillis() >= enrollStartAt) {
+            enrollStartAt = 0;
             enrolling = true;
             enrollBuf = new short[RATE * ENROLL_SECONDS];
             enrollPos = 0;
             Shared.enrollMsg = "Recording for " + ENROLL_SECONDS + " seconds. Say the phrase now";
+        }
+        if (enrollStartAt != 0) {
+            Shared.liveScore = -1; // waiting for the recording to start, the detector rests
+            return;
         }
         if (enrolling) {
             int c = Math.min(n, enrollBuf.length - enrollPos);
@@ -268,7 +300,7 @@ final class MicCapture extends Thread {
                         + (TemplateBuilder.MIN_TEMPLATES - have) + " more" + saved;
             }
         } catch (IllegalArgumentException e) {
-            Shared.enrollMsg = e.getMessage() + ". Tap Record sample to try again";
+            Shared.enrollMsg = e.getMessage() + ". Record the sample again";
         }
         enrollBuf = null;
         // The detector heard nothing while recording, so its streaming state is stale.
